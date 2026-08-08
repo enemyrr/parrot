@@ -27,6 +27,12 @@ final class RecordingOverlay {
 
     private var window: NSPanel?
     private let model = OverlayModel()
+    /// Bumped by every show() and hide(). The deferred closures both paths
+    /// schedule — the one-tick state set on appear, the grace-period orderOut
+    /// on exit — only act if they are still the newest thing that happened.
+    /// The old guard (`state == .hidden`) let a rapid show/hide interleaving
+    /// strand the panel: visible with hidden content, or out with live state.
+    private var generation = 0
 
     init(sensitivity: Double = 1) {
         model.sensitivity = Float(sensitivity)
@@ -46,6 +52,7 @@ final class RecordingOverlay {
 
     func show(_ state: State, mode: DictationMode = .dictate) {
         ensureWindow()
+        generation += 1
         // Set before the state so the first layout of an appearing pill is
         // already wearing the right mode — switching it a tick later would read
         // as the pill changing its mind.
@@ -55,16 +62,21 @@ final class RecordingOverlay {
         }
         model.startTicking()
         guard let window else { return }
-        let needsAppear = !window.isVisible
-        if needsAppear {
-            positionAtBottomCenter(window)
+        // Position on every show, not just on appear. A pill re-shown inside
+        // the previous hide's grace period kept its old frame — after a screen
+        // or Space change, that could be a frame nowhere near where the user
+        // is looking, with nothing to ever correct it while the churn lasted.
+        positionAtBottomCenter(window)
+        if !window.isVisible {
             window.orderFrontRegardless()
             // The off-screen layout draws `lastVisible`, so point it at the
             // incoming state before that first pass.
             model.lastVisible = state
             // Defer the state change so SwiftUI lays out in the .hidden style
             // first, then animates to the visible style on the next runloop tick.
-            DispatchQueue.main.async { [model] in
+            let expected = generation
+            DispatchQueue.main.async { [weak self, model] in
+                guard let self, self.generation == expected else { return }
                 model.state = state
             }
         } else {
@@ -73,13 +85,15 @@ final class RecordingOverlay {
     }
 
     func hide() {
+        generation += 1
+        let expected = generation
         model.state = .hidden
         // Let the slide-down play out before yanking the window — otherwise it
         // just pops away.
         let window = self.window
-        DispatchQueue.main.asyncAfter(deadline: .now() + OverlayPill.exitDuration) { [model] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + OverlayPill.exitDuration) { [weak self, model] in
             // A show() during the grace period wins — don't yank its window.
-            guard model.state == .hidden else { return }
+            guard let self, self.generation == expected else { return }
             window?.orderOut(nil)
             model.stopTicking()
         }

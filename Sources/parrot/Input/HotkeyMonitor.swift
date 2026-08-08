@@ -38,10 +38,18 @@ final class HotkeyMonitor {
 
     private enum State {
         case idle
+        /// A bare modifier is down but hasn't survived the arming delay yet.
+        /// Most bare-modifier presses are the first half of a shortcut — ⌃ of
+        /// a ⌃C — and beginning on the raw edge started and tore down a whole
+        /// recording (mic, pill, AX walk) for every one of them.
+        case arming(since: Date)
         /// Key is physically down; `since` decides tap vs hold on release.
         case holding(since: Date)
-        /// Released quickly — waiting to see if a second tap arrives.
-        case awaitingSecondTap
+        /// Released quickly — waiting to see if a second tap arrives. `begun`
+        /// says whether a recording is live: a release inside the arming delay
+        /// never opened the mic, and if no second tap comes there is nothing
+        /// to end.
+        case awaitingSecondTap(begun: Bool)
         case latched
     }
 
@@ -94,6 +102,13 @@ final class HotkeyMonitor {
     private let bindings: [Binding]
     private let debug: Bool
     private let config: LatchSettings
+    /// How long a bare modifier must stay down, alone, before `.begin` fires.
+    /// Speech starts well over 150ms after a deliberate keypress, so the delay
+    /// costs no audible audio — while a chorded shortcut almost always lands
+    /// its second key inside it, which is what makes those silent now instead
+    /// of a begin/cancel churn. Key-based hotkeys begin on the raw edge; they
+    /// aren't half of anyone's shortcut.
+    private let armMs: Int
     var onEvent: ((Event) -> Void)?
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -108,19 +123,33 @@ final class HotkeyMonitor {
     private var activeMode: DictationMode = .dictate
     /// Fires if no second tap arrives; resolves the ambiguous quick release.
     private var doubleTapTimer: DispatchSourceTimer?
+    /// Resolves `.arming` into a real hold.
+    private var armingTimer: DispatchSourceTimer?
     /// Backstop so a forgotten hands-free session doesn't record forever.
     private var maxDurationTimer: DispatchSourceTimer?
 
     private static let escapeKeyCode = Int64(KeyNames.escape)
+    static let defaultArmMs = 150
 
-    init(hotkeys: [(DictationMode, Hotkey)], config: LatchSettings = .default, debug: Bool = false) {
+    init(
+        hotkeys: [(DictationMode, Hotkey)],
+        config: LatchSettings = .default,
+        debug: Bool = false,
+        armMs: Int = defaultArmMs
+    ) {
         self.bindings = hotkeys.map(Binding.init(mode:hotkey:))
         self.config = config
         self.debug = debug
+        self.armMs = armMs
     }
 
-    convenience init(hotkey: Hotkey = .fn, config: LatchSettings = .default, debug: Bool = false) {
-        self.init(hotkeys: [(.dictate, hotkey)], config: config, debug: debug)
+    convenience init(
+        hotkey: Hotkey = .fn,
+        config: LatchSettings = .default,
+        debug: Bool = false,
+        armMs: Int = defaultArmMs
+    ) {
+        self.init(hotkeys: [(.dictate, hotkey)], config: config, debug: debug, armMs: armMs)
     }
 
     func start(onEvent: @escaping (Event) -> Void) throws {
@@ -161,10 +190,16 @@ final class HotkeyMonitor {
         // A session in flight has to be told it's over. The caller stops
         // listening here — changing the hotkey in settings restarts the
         // monitor — and without a terminal event the microphone stays open
-        // with nothing left that could ever close it.
-        if case .idle = state {} else {
+        // with nothing left that could ever close it. Only sessions that
+        // actually began, though: an arming press or an unbegun tap never
+        // opened the mic, so there is nothing to cancel.
+        switch state {
+        case .holding, .latched, .awaitingSecondTap(begun: true):
             onEvent?(.cancelled)
+        case .idle, .arming, .awaitingSecondTap:
+            break
         }
+        cancelArmingTimer()
         cancelDoubleTapTimer()
         cancelMaxDurationTimer()
         if let tap {
@@ -231,8 +266,12 @@ final class HotkeyMonitor {
     /// hands-free states: there the key is not held, the user is meant to keep
     /// working, and typing has nothing to do with the recording.
     private var abortsOnKeystroke: Bool {
-        guard case .holding = state else { return false }
-        return bindings.first { $0.mode == activeMode }?.keyCode == nil
+        switch state {
+        case .holding, .arming:
+            return bindings.first { $0.mode == activeMode }?.keyCode == nil
+        default:
+            return false
+        }
     }
 
     func handle(type: CGEventType, flags: CGEventFlags, keycode: Int64) {
@@ -253,9 +292,15 @@ final class HotkeyMonitor {
                 handleEscape()
                 return
             }
-            // Anything else typed over a held modifier is a shortcut.
+            // Anything else typed over a held modifier is a shortcut. If it
+            // lands inside the arming delay nothing has begun yet, so the
+            // shortcut costs nothing at all — no mic, no pill, no event.
             if abortsOnKeystroke {
-                finish(.cancelled)
+                if case .arming = state {
+                    abandon()
+                } else {
+                    finish(.cancelled)
+                }
                 return
             }
         }
@@ -305,18 +350,28 @@ final class HotkeyMonitor {
         switch state {
         case .idle:
             activeMode = mode
-            state = .holding(since: Date())
-            onEvent?(.begin(mode))
+            let isBareModifier = bindings.first { $0.mode == mode }?.keyCode == nil
+            if isBareModifier && armMs > 0 {
+                // Don't begin yet — this press is more likely the ⌃ of a ⌃C
+                // than a dictation. The arming timer resolves it either way.
+                state = .arming(since: Date())
+                startArmingTimer()
+            } else {
+                state = .holding(since: Date())
+                onEvent?(.begin(mode))
+            }
 
         case .latched where mode == activeMode:
             // Second tap of hands-free mode: stop and transcribe.
             finish(.end)
 
-        case .awaitingSecondTap where mode == activeMode:
-            // The tap we were waiting for. Already recording — just latch.
+        case .awaitingSecondTap(let begun) where mode == activeMode:
+            // The tap we were waiting for. A first tap short enough to beat
+            // the arming delay never opened the mic, so open it now.
             cancelDoubleTapTimer()
             state = .latched
             armMaxDurationTimer()
+            if !begun { onEvent?(.begin(activeMode)) }
             onEvent?(.latched)
 
         default:
@@ -327,54 +382,106 @@ final class HotkeyMonitor {
     }
 
     private func handleRelease(_ mode: DictationMode) {
-        guard mode == activeMode, case .holding(let since) = state else {
-            // The other mode's key, the key that stopped a hands-free
-            // recording, or the second tap's release. Nothing to do.
+        guard mode == activeMode else {
+            // The other mode's key. Nothing to do.
             return
         }
 
-        let heldMs = Date().timeIntervalSince(since) * 1000
-        let wasATap = config.enabled && heldMs < Double(config.tapMs)
+        switch state {
+        case .arming:
+            // Released before the mic ever opened. With latch on it may still
+            // be the first half of a double-tap; alone, it was nothing at all
+            // — no recording exists, so no event fires either way.
+            cancelArmingTimer()
+            if config.enabled {
+                state = .awaitingSecondTap(begun: false)
+                startDoubleTapTimer()
+            } else {
+                state = .idle
+            }
 
-        guard wasATap else {
-            // A real hold. End immediately — the push-to-talk path keeps its
-            // original zero added latency.
-            finish(.end)
-            return
+        case .holding(let since):
+            let heldMs = Date().timeIntervalSince(since) * 1000
+            let wasATap = config.enabled && heldMs < Double(config.tapMs)
+
+            guard wasATap else {
+                // A real hold. End immediately — the push-to-talk path keeps
+                // its original zero added latency.
+                finish(.end)
+                return
+            }
+
+            // Too short to be speech. Wait out the double-tap window before
+            // committing, so a second tap can promote this into hands-free mode.
+            state = .awaitingSecondTap(begun: true)
+            startDoubleTapTimer()
+
+        default:
+            // The key that stopped a hands-free recording, or the second
+            // tap's release. Nothing to do.
+            break
         }
-
-        // Too short to be speech. Wait out the double-tap window before
-        // committing, so a second tap can promote this into hands-free mode.
-        state = .awaitingSecondTap
-        startDoubleTapTimer()
     }
 
     private func handleEscape() {
         switch state {
         case .idle:
             break
+        case .arming, .awaitingSecondTap(begun: false):
+            abandon()
         case .holding, .awaitingSecondTap, .latched:
             finish(.cancelled)
         }
     }
 
     private func finish(_ event: Event) {
+        cancelArmingTimer()
         cancelDoubleTapTimer()
         cancelMaxDurationTimer()
         state = .idle
         onEvent?(event)
     }
 
+    /// Reset without an event. Nothing begun means nothing to end — an event
+    /// here would make the daemon tear down a recording that never existed.
+    private func abandon() {
+        cancelArmingTimer()
+        cancelDoubleTapTimer()
+        state = .idle
+    }
+
     // MARK: - Timers
+
+    private func startArmingTimer() {
+        cancelArmingTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(armMs))
+        timer.setEventHandler { [weak self] in
+            guard let self, case .arming(let since) = self.state else { return }
+            // Held alone past the delay — it's a dictation. `since` stays the
+            // physical press, so tap-vs-hold on release measures the real hold.
+            self.state = .holding(since: since)
+            self.onEvent?(.begin(self.activeMode))
+        }
+        timer.resume()
+        armingTimer = timer
+    }
+
+    private func cancelArmingTimer() {
+        armingTimer?.cancel()
+        armingTimer = nil
+    }
 
     private func startDoubleTapTimer() {
         cancelDoubleTapTimer()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .milliseconds(config.windowMs))
         timer.setEventHandler { [weak self] in
-            guard let self, case .awaitingSecondTap = self.state else { return }
-            // No second tap — it was just a short press after all.
-            self.finish(.end)
+            guard let self, case .awaitingSecondTap(let begun) = self.state else { return }
+            // No second tap — it was just a short press after all. If it was
+            // over before the mic opened, it never became a recording, and
+            // ending nothing would transcribe a fraction of a second of air.
+            begun ? self.finish(.end) : self.abandon()
         }
         timer.resume()
         doubleTapTimer = timer

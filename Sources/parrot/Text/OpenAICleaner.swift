@@ -12,14 +12,15 @@ struct OpenAICleaner: TextCleaner {
     static let defaultModel = "gpt-5.6-luna"
 
     private let model: String
-    /// "minimal" | "low" | "medium" | "high"; empty means the model's default.
+    /// Already translated for the model by `OpenAIReasoning`; empty means the
+    /// model's default.
     private let reasoningEffort: String
     private let prompt: String
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
 
     init(model: String, reasoningEffort: String, prompt: String) {
         self.model = model
-        self.reasoningEffort = reasoningEffort
+        self.reasoningEffort = OpenAIReasoning.effort(reasoningEffort, model: model)
         self.prompt = prompt
     }
 

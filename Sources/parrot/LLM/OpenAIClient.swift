@@ -18,7 +18,7 @@ struct OpenAIClient: LLMClient {
 
     init(model: String, reasoningEffort: String) {
         self.model = model
-        self.reasoningEffort = reasoningEffort
+        self.reasoningEffort = OpenAIReasoning.effort(reasoningEffort, model: model)
     }
 
     func complete(_ request: LLMRequest) async throws -> String {
@@ -159,6 +159,7 @@ struct OpenAIClient: LLMClient {
 enum OpenAIBudget {
     static func reasoningHeadroom(effort: String) -> Int {
         switch effort {
+        case "none": return 256
         case "minimal": return 1_024
         case "low": return 2_048
         case "medium": return 4_096
@@ -166,5 +167,24 @@ enum OpenAIBudget {
         // Unset: the model decides, so assume it decides to think.
         default: return 4_096
         }
+    }
+}
+
+/// Which spelling of the reasoning knob a given model actually accepts.
+///
+/// The scale was renamed under us: gpt-5-era models take
+/// `minimal|low|medium|high`, gpt-5.6 and later take
+/// `none|low|medium|high|xhigh|max` and reject `minimal` with an HTTP 400 —
+/// which made every dictation's cleanup silently fail for anyone who had
+/// picked Minimal and then upgraded models. The settings keep one stable
+/// vocabulary; this translates it per model at request time.
+///
+/// Shared for the same reason as `OpenAIBudget`: one fact about one API.
+enum OpenAIReasoning {
+    static func effort(_ effort: String, model: String) -> String {
+        // Prefix-matched so dated snapshots (`gpt-5.6-luna-2026-01-…`) resolve
+        // the same as their base id.
+        guard effort == "minimal", model.hasPrefix("gpt-5.6") else { return effort }
+        return "none"
     }
 }
