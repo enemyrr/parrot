@@ -343,38 +343,44 @@ final class HotkeyMonitorTests: XCTestCase {
     }
 
     func testHoldPastArmingDelayBegins() {
-        let (m, events) = monitor(armMs: 30)
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        let (m, events) = twoModeMonitor(armMs: 30)
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty, "begin waits out the arming delay")
 
         let armed = expectation(description: "arming timer fired")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { armed.fulfill() }
         wait(for: [armed], timeout: 1)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin(.squawk)])
 
         // Held past tapMs measured from the physical press, so this is a hold.
         Thread.sleep(forTimeInterval: 0.3)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .end])
+        XCTAssertEqual(events.recorded, [.begin(.squawk), .end])
     }
 
     /// A tap shorter than the arming delay never opened the mic — the second
     /// tap has to begin the recording it latches.
     func testTapBeforeArmingLatchesOnSecondTap() {
-        let (m, events) = monitor(armMs: 150)
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        let (m, events) = twoModeMonitor(armMs: 150)
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty)
 
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .latched])
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
+        XCTAssertEqual(events.recorded, [.begin(.squawk), .latched])
     }
 
     /// An accidental bare tap used to transcribe a fraction of a second of
-    /// air — the "Yeah." dictations. Nothing began, so nothing ends.
+    /// air — the "Yeah." squawks. Nothing began, so nothing ends.
     func testTapBeforeArmingExpiresSilently() {
-        let (m, events) = monitor(windowMs: 60, armMs: 150)
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        let m = HotkeyMonitor(
+            hotkeys: [(.dictate, .fn), (.squawk, .control)],
+            config: LatchSettings(enabled: true, tapMs: 300, windowMs: 60, maxSeconds: 300),
+            armMs: 150
+        )
+        let events = Events()
+        m.onEvent = { events.append($0) }
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
 
         let expired = expectation(description: "double-tap window expired")
@@ -384,21 +390,32 @@ final class HotkeyMonitorTests: XCTestCase {
     }
 
     func testTapBeforeArmingWithLatchOffIsSilent() {
-        let (m, events) = monitor(latch: false, armMs: 150)
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        var config = LatchSettings.default
+        config.enabled = false
+        let m = HotkeyMonitor(hotkeys: [(.squawk, .control)], config: config, armMs: 150)
+        let events = Events()
+        m.onEvent = { events.append($0) }
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty)
     }
 
     func testEscapeDuringArmingIsSilent() {
-        let (m, events) = monitor(armMs: 150)
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        let (m, events) = twoModeMonitor(armMs: 150)
+        m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .keyDown, flags: [], keycode: escape)
         XCTAssertTrue(events.recorded.isEmpty, "nothing begun means nothing to cancel")
     }
 
-    /// A key-based shortcut is deliberate by construction — it must keep its
-    /// zero-latency begin.
+    /// Fn is nobody's shortcut prefix, and it's the dictation key — it must
+    /// keep its zero-latency begin even when the arming delay is on.
+    func testFnIsNeverArmed() {
+        let (m, events) = twoModeMonitor(armMs: 150)
+        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
+        XCTAssertEqual(events.recorded, [.begin(.dictate)], "the pill must not wait on Fn")
+    }
+
+    /// A key-based shortcut is deliberate by construction — same rule.
     func testKeyShortcutIsNotArmed() {
         let (m, events) = monitor(hotkey: combo, armMs: 150)
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)

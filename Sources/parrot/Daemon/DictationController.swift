@@ -472,7 +472,7 @@ final class DictationController {
             overlay?.show(.latched, mode: mode)
             menuBar?.setState(.latched)
         case .cancelled:
-            _ = capture.stop()
+            capture.stopAsync { _ in }
             systemMute.restore()
             isRecording = false
             isLatched = false
@@ -552,7 +552,6 @@ final class DictationController {
 
     private func endRecording() {
         guard isRecording else { return }
-        let samples = capture.stop()
         // With the mic, not with the text: transcription and cleanup can take
         // seconds, and there is no reason for the Mac to stay silent through
         // them once nothing is listening.
@@ -564,6 +563,19 @@ final class DictationController {
         overlay?.show(.transcribing, mode: mode)
         menuBar?.setState(.transcribing)
 
+        // Off the main thread, for the same reason the start is: stopping the
+        // engine can block, and this runs a runloop turn after the hotkey tap
+        // callback. A tap the system judges slow gets disabled, and a disabled
+        // tap misses the next key's edges entirely.
+        capture.stopAsync { [weak self] samples in
+            Task { @MainActor [weak self] in
+                self?.transcribe(samples: samples, wasLatched: wasLatched)
+            }
+        }
+    }
+
+    /// The back half of `endRecording`, once the captured audio is in hand.
+    private func transcribe(samples: [Float], wasLatched: Bool) {
         let seconds = Double(samples.count) / AudioCapture.targetSampleRate
         FileHandle.standardError.write(Data(
             String(format: "○ captured %.2fs · rms %.3f\n", seconds, computeRMS(samples)).utf8
@@ -820,7 +832,7 @@ final class DictationController {
     private func endOverlayPreview() {
         guard isPreviewing else { return }
         isPreviewing = false
-        _ = capture.stop()
+        capture.stopAsync { _ in }
         overlay?.hide()
         // Put the overlay back the way the settings say it should be — the
         // preview may have created one that shouldn't exist, or changed the

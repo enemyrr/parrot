@@ -64,12 +64,20 @@ final class HotkeyMonitor {
         /// Keycode of a key-based hotkey, as the tap reports it. Nil for a
         /// bare modifier, which is also what distinguishes the two shapes.
         let keyCode: Int64?
+        /// Whether pressing this is routinely the first half of a shortcut.
+        ///
+        /// ⌃ ⌥ ⇧ ⌘ are: ⌃C, ⌘S, ⌃← all start with the key held alone, which is
+        /// indistinguishable from the start of a dictation until the second key
+        /// lands. Fn is not — nothing anyone types starts by holding Fn and
+        /// waiting — so it begins on the raw edge and keeps its zero latency.
+        let needsArming: Bool
 
         init(mode: DictationMode, hotkey: Hotkey) {
             self.mode = mode
             self.hotkey = hotkey
             self.modifierMask = hotkey.isBareModifier ? hotkey.modifiers.cgFlags : []
             self.keyCode = hotkey.keyCode.map(Int64.init)
+            self.needsArming = hotkey.isBareModifier && hotkey.modifiers != .fn
         }
     }
 
@@ -102,12 +110,12 @@ final class HotkeyMonitor {
     private let bindings: [Binding]
     private let debug: Bool
     private let config: LatchSettings
-    /// How long a bare modifier must stay down, alone, before `.begin` fires.
-    /// Speech starts well over 150ms after a deliberate keypress, so the delay
-    /// costs no audible audio — while a chorded shortcut almost always lands
+    /// How long a chord-capable modifier must stay down, alone, before
+    /// `.begin` fires. Speech starts well over this after a deliberate
+    /// keypress, so the delay costs no audible audio — while a shortcut lands
     /// its second key inside it, which is what makes those silent now instead
-    /// of a begin/cancel churn. Key-based hotkeys begin on the raw edge; they
-    /// aren't half of anyone's shortcut.
+    /// of a begin/cancel churn. Only `Binding.needsArming` keys pay it; Fn and
+    /// key-based hotkeys begin on the raw edge.
     private let armMs: Int
     var onEvent: ((Event) -> Void)?
     private var tap: CFMachPort?
@@ -129,7 +137,10 @@ final class HotkeyMonitor {
     private var maxDurationTimer: DispatchSourceTimer?
 
     private static let escapeKeyCode = Int64(KeyNames.escape)
-    static let defaultArmMs = 150
+    /// Measured against real shortcut use rather than guessed: ⌃C is over in
+    /// well under this, but ⌃← to switch Spaces is routinely held longer, and
+    /// 150ms still let a stream of those through as begin/cancel churn.
+    static let defaultArmMs = 250
 
     init(
         hotkeys: [(DictationMode, Hotkey)],
@@ -222,6 +233,27 @@ final class HotkeyMonitor {
         guard let tap else { return }
         FileHandle.standardError.write(Data("hotkey tap was disabled — re-enabling\n".utf8))
         CGEvent.tapEnable(tap: tap, enable: true)
+        resyncPressedState()
+    }
+
+    /// Reconcile `pressed` with the keyboard as it actually is right now.
+    ///
+    /// A disabled tap delivers nothing, so the release of a key held across the
+    /// outage never arrives. `pressed` then still says the key is down, `wants`
+    /// filters the next press as a no-change repeat, and the recording it
+    /// started can never be ended by anything — the microphone stays open for
+    /// the life of the daemon. Reading the live flags is the only way back.
+    private func resyncPressedState() {
+        let live = CGEventSource.flagsState(.combinedSessionState)
+        for binding in bindings where binding.keyCode == nil {
+            setPressed(binding.mode, live.contains(binding.modifierMask))
+        }
+        // A key-based hotkey has no flag to read back. If one was mid-session
+        // when the tap died, its keyUp is gone for good, so cut it loose rather
+        // than leave it recording forever.
+        if case .idle = state {} else if bindings.first(where: { $0.mode == activeMode })?.keyCode != nil {
+            finish(.cancelled)
+        }
     }
 
     /// Whether an event is worth handing to the state machine.
@@ -350,8 +382,7 @@ final class HotkeyMonitor {
         switch state {
         case .idle:
             activeMode = mode
-            let isBareModifier = bindings.first { $0.mode == mode }?.keyCode == nil
-            if isBareModifier && armMs > 0 {
+            if bindings.first(where: { $0.mode == mode })?.needsArming == true, armMs > 0 {
                 // Don't begin yet — this press is more likely the ⌃ of a ⌃C
                 // than a dictation. The arming timer resolves it either way.
                 state = .arming(since: Date())

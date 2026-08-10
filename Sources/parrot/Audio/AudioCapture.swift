@@ -153,18 +153,29 @@ final class AudioCapture {
     }
 
     /// Stop recording and return all captured samples (16 kHz mono Float32).
-    /// Waits for any in-flight `startAsync` first, so a press released faster
-    /// than the engine could open still returns whatever was captured.
+    ///
+    /// Blocks until any in-flight `startAsync` has finished — which is why the
+    /// daemon must use `stopAsync` instead. Blocking the main thread here got
+    /// the hotkey tap disabled by the system for being too slow, and a tap that
+    /// misses a key's release edge strands the recording open forever.
     @discardableResult
     func stop() -> [Float] {
-        queue.sync {
-            guard isRecording else { return [] }
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-            isRecording = false
+        queue.sync { performStop() }
+    }
 
-            return drain()
-        }
+    /// Stop off the calling thread. `completion` receives the captured samples
+    /// on the capture queue — hop to main before touching UI.
+    func stopAsync(completion: @escaping ([Float]) -> Void) {
+        queue.async { completion(self.performStop()) }
+    }
+
+    private func performStop() -> [Float] {
+        guard isRecording else { return [] }
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        isRecording = false
+
+        return drain()
     }
 
     /// Hand back everything captured and reset the buffer to its baseline.
