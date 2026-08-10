@@ -26,7 +26,24 @@ final class AudioCapture {
         interleaved: false
     )!
 
-    private let engine = AVAudioEngine()
+    /// How long the engine stays warm after a recording before the microphone
+    /// is handed back to the system.
+    ///
+    /// The trade-off this number is: an engine kept forever makes every
+    /// recording after the first one open instantly, but macOS attributes the
+    /// microphone to whoever holds the input client — not to whoever is
+    /// actually reading samples — so the orange in-use dot never goes out and
+    /// parrot looks like it is listening around the clock. Tearing it down on
+    /// every stop cures that and makes each recording pay the AudioUnit
+    /// instantiation again. Idling it out keeps back-to-back dictation warm and
+    /// still gives the microphone back a couple of seconds after you stop.
+    private static let idleReleaseSeconds: TimeInterval = 2
+
+    /// Nil while released. Rebuilt on the next start.
+    private var engine: AVAudioEngine?
+    /// Cancels a pending idle release: bumped by every start and every stop, so
+    /// a release only fires if nothing has happened since it was scheduled.
+    private var releaseToken = 0
     private var samples: [Float] = []
     private var isRecording = false
     private let lock = NSLock()
@@ -86,7 +103,11 @@ final class AudioCapture {
 
     private func performStart() throws {
         guard !isRecording else { return }
+        // Beats any release scheduled by the previous stop to the punch.
+        releaseToken += 1
 
+        let engine = self.engine ?? AVAudioEngine()
+        self.engine = engine
         let input = engine.inputNode
         // Before the format is read: switching device changes the node's sample
         // rate and channel count, and a tap installed with the old format would
@@ -170,12 +191,36 @@ final class AudioCapture {
     }
 
     private func performStop() -> [Float] {
-        guard isRecording else { return [] }
+        guard isRecording, let engine else { return [] }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         isRecording = false
+        scheduleIdleRelease()
 
         return drain()
+    }
+
+    /// Give the microphone back if nothing else happens for a moment.
+    private func scheduleIdleRelease() {
+        releaseToken += 1
+        let token = releaseToken
+        queue.asyncAfter(deadline: .now() + Self.idleReleaseSeconds) { [weak self] in
+            guard let self, self.releaseToken == token, !self.isRecording else { return }
+            self.releaseEngine()
+        }
+    }
+
+    /// Drop the engine so the input client closes and the system's in-use
+    /// indicator goes out. Everything derived from the old engine's input
+    /// format goes with it — the replacement may open on a different device.
+    private func releaseEngine() {
+        guard let engine else { return }
+        engine.stop()
+        engine.reset()
+        self.engine = nil
+        converter = nil
+        converterInputFormat = nil
+        outBuffer = nil
     }
 
     /// Hand back everything captured and reset the buffer to its baseline.

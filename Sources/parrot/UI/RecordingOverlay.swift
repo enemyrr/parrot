@@ -60,6 +60,7 @@ final class RecordingOverlay {
         if state == .recording {
             model.reset()
         }
+        model.isRetired = false
         model.startTicking()
         guard let window else { return }
         // Position on every show, not just on appear. A pill re-shown inside
@@ -96,6 +97,13 @@ final class RecordingOverlay {
             guard let self, self.generation == expected else { return }
             window?.orderOut(nil)
             model.stopTicking()
+            // Tear the content down, not just the window. The pill keeps
+            // drawing `lastVisible` on its way out, and that is nearly always
+            // the spinner — whose `TimelineView(.animation)` goes on animating
+            // in an ordered-out window for the rest of the daemon's life. It
+            // costs a redraw every frame forever, which reads to the Mac as an
+            // app that is permanently busy.
+            model.isRetired = true
         }
     }
 
@@ -210,6 +218,9 @@ final class OverlayModel: ObservableObject {
     /// the instant the exit starts, so switching content on it swapped the
     /// spinner back to the waveform for the length of the collapse.
     var lastVisible: RecordingOverlay.State = .recording
+    /// Off screen and done animating — the pill draws nothing at all. Distinct
+    /// from `.hidden`, which is still mid-exit and has to keep drawing.
+    @Published var isRetired = true
     /// Drives the visualiser, the accent and the glyph — the three things that
     /// make the two modes unmistakable at a glance.
     @Published var mode: DictationMode = .dictate
@@ -348,25 +359,31 @@ struct OverlayPill: View {
     private var content: some View {
         let shown = isHidden ? model.lastVisible : model.state
         let accent = OverlayPill.accent(model.mode, shown)
-        switch shown {
-        case .hidden, .recording:
-            Waveform(model: model, accent: accent)
-        case .latched:
-            HStack(spacing: 7) {
+        if model.isRetired {
+            // Nothing to draw and, more to the point, no `TimelineView` left
+            // running in a window nobody can see.
+            Color.clear.frame(width: Waveform.size.width, height: Waveform.size.height)
+        } else {
+            switch shown {
+            case .hidden, .recording:
                 Waveform(model: model, accent: accent)
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(accent.flat)
+            case .latched:
+                HStack(spacing: 7) {
+                    Waveform(model: model, accent: accent)
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent.flat)
+                        .transition(.blurReplace)
+                }
+            case .transcribing, .thinking:
+                BusySpinner(accent: accent)
+                    .frame(width: Waveform.size.width, height: Waveform.size.height)
+                    // Identified by state so the warm spinner and the violet one
+                    // are two views crossfading, not one view whose gradient jumps
+                    // — `AnyShapeStyle` won't interpolate on its own.
+                    .id(shown)
                     .transition(.blurReplace)
             }
-        case .transcribing, .thinking:
-            BusySpinner(accent: accent)
-                .frame(width: Waveform.size.width, height: Waveform.size.height)
-                // Identified by state so the warm spinner and the violet one
-                // are two views crossfading, not one view whose gradient jumps
-                // — `AnyShapeStyle` won't interpolate on its own.
-                .id(shown)
-                .transition(.blurReplace)
         }
     }
 
