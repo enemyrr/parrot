@@ -26,24 +26,14 @@ final class AudioCapture {
         interleaved: false
     )!
 
-    /// How long the engine stays warm after a recording before the microphone
-    /// is handed back to the system.
+    /// Built once and kept for the life of the daemon.
     ///
-    /// The trade-off this number is: an engine kept forever makes every
-    /// recording after the first one open instantly, but macOS attributes the
-    /// microphone to whoever holds the input client — not to whoever is
-    /// actually reading samples — so the orange in-use dot never goes out and
-    /// parrot looks like it is listening around the clock. Tearing it down on
-    /// every stop cures that and makes each recording pay the AudioUnit
-    /// instantiation again. Idling it out keeps back-to-back dictation warm and
-    /// still gives the microphone back a couple of seconds after you stop.
-    private static let idleReleaseSeconds: TimeInterval = 2
-
-    /// Nil while released. Rebuilt on the next start.
-    private var engine: AVAudioEngine?
-    /// Cancels a pending idle release: bumped by every start and every stop, so
-    /// a release only fires if nothing has happened since it was scheduled.
-    private var releaseToken = 0
+    /// Tearing it down between recordings to release the microphone was tried
+    /// and reverted: a rebuilt engine reconfigures its input asynchronously, so
+    /// the format read before `installTap` no longer matched the node's by the
+    /// time the tap went on, and AVFoundation raises an *Objective-C exception*
+    /// for that — which Swift cannot catch, so it killed the daemon outright.
+    private let engine = AVAudioEngine()
     private var samples: [Float] = []
     private var isRecording = false
     private let lock = NSLock()
@@ -103,28 +93,26 @@ final class AudioCapture {
 
     private func performStart() throws {
         guard !isRecording else { return }
-        // Beats any release scheduled by the previous stop to the punch.
-        releaseToken += 1
 
-        let engine = self.engine ?? AVAudioEngine()
-        self.engine = engine
         let input = engine.inputNode
-        // Before the format is read: switching device changes the node's sample
-        // rate and channel count, and a tap installed with the old format would
-        // be rejected the moment the engine starts.
         selectDevice(on: input)
-        let inputFormat = input.outputFormat(forBus: 0)
         let targetFormat = Self.targetFormat
-        let converter = try cachedConverter(for: inputFormat)
 
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         samples.reserveCapacity(Self.baselineCapacity)
         lock.unlock()
 
-        // Tap with input format; convert inside the callback.
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.process(buffer: buffer, converter: converter, targetFormat: targetFormat)
+        // Deliberately `format: nil` — "whatever this bus is actually running".
+        //
+        // Passing a format read a moment earlier is a crash waiting for a
+        // device change: `selectDevice` reconfigures the input asynchronously,
+        // and a tap whose format no longer matches the node's raises an
+        // Objective-C exception that no Swift `catch` can stop. Asking the node
+        // for its own format cannot mismatch, so this whole class of crash is
+        // gone. The converter is built from the first buffer instead.
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+            self?.process(buffer: buffer, targetFormat: targetFormat)
         }
 
         engine.prepare()
@@ -191,36 +179,12 @@ final class AudioCapture {
     }
 
     private func performStop() -> [Float] {
-        guard isRecording, let engine else { return [] }
+        guard isRecording else { return [] }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         isRecording = false
-        scheduleIdleRelease()
 
         return drain()
-    }
-
-    /// Give the microphone back if nothing else happens for a moment.
-    private func scheduleIdleRelease() {
-        releaseToken += 1
-        let token = releaseToken
-        queue.asyncAfter(deadline: .now() + Self.idleReleaseSeconds) { [weak self] in
-            guard let self, self.releaseToken == token, !self.isRecording else { return }
-            self.releaseEngine()
-        }
-    }
-
-    /// Drop the engine so the input client closes and the system's in-use
-    /// indicator goes out. Everything derived from the old engine's input
-    /// format goes with it — the replacement may open on a different device.
-    private func releaseEngine() {
-        guard let engine else { return }
-        engine.stop()
-        engine.reset()
-        self.engine = nil
-        converter = nil
-        converterInputFormat = nil
-        outBuffer = nil
     }
 
     /// Hand back everything captured and reset the buffer to its baseline.
@@ -236,6 +200,18 @@ final class AudioCapture {
         samples = []
         samples.reserveCapacity(Self.baselineCapacity)
         return captured
+    }
+
+    /// The tap's entry point: resolve the converter from the format the buffer
+    /// actually arrived in, then convert. Cached across callbacks and rebuilt
+    /// only when the device changes format under us.
+    ///
+    /// Runs on the audio thread, which is also the only thread that touches the
+    /// converter cache — the tap is serialized and no tap is installed while
+    /// `performStart` runs, so there is no second writer.
+    private func process(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
+        guard let converter = try? cachedConverter(for: buffer.format) else { return }
+        process(buffer: buffer, converter: converter, targetFormat: targetFormat)
     }
 
     /// Internal rather than private so tests can drive the conversion path
