@@ -472,7 +472,7 @@ final class DictationController {
             overlay?.show(.latched, mode: mode)
             menuBar?.setState(.latched)
         case .cancelled:
-            capture.stopAsync { _ in }
+            _ = capture.stop()
             systemMute.restore()
             isRecording = false
             isLatched = false
@@ -492,38 +492,25 @@ final class DictationController {
     private func beginRecording(_ mode: DictationMode) {
         // A preview owns the same microphone and the same pill. Dictation wins.
         endOverlayPreview()
+        // The microphone opens first, and only then does the pill claim to be
+        // listening. Showing it earlier makes it lie: the user starts talking
+        // into a device that isn't up yet and loses the front of the sentence.
+        do {
+            try capture.start()
+        } catch {
+            FileHandle.standardError.write(Data("capture failed: \(error)\n".utf8))
+            return
+        }
         self.mode = mode
         isRecording = true
         isLatched = false
-        // Pill and menu bar first, engine second. `AVAudioEngine.start()` can
-        // block for hundreds of milliseconds, and that wait belongs behind the
-        // pill, not in front of it — the old order was why the pill trailed
-        // the keypress by however long CoreAudio felt like taking.
+        // After the capture opened, not before: a start that throws would
+        // otherwise silence the Mac for a recording that never happened.
+        if settings.audio.muteWhileDictating {
+            systemMute.mute()
+        }
         overlay?.show(.recording, mode: mode)
         menuBar?.setState(.recording)
-        capture.startAsync { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let error {
-                    // Only a session still in flight needs unwinding — a fast
-                    // release has already been through endRecording with an
-                    // empty capture and cleaned up after itself.
-                    guard self.isRecording else { return }
-                    FileHandle.standardError.write(Data("capture failed: \(error)\n".utf8))
-                    self.isRecording = false
-                    self.isLatched = false
-                    self.overlay?.hide()
-                    self.menuBar?.setState(.idle)
-                    return
-                }
-                // Mute only once the mic is actually open, and only if the
-                // recording it was opened for is still running — a start that
-                // failed or a session already ended must not silence the Mac
-                // with nothing left to restore it.
-                guard self.isRecording, self.settings.audio.muteWhileDictating else { return }
-                self.systemMute.mute()
-            }
-        }
         // Read the screen now, while the user is still talking, rather than
         // after they stop: the walk costs a few hundred milliseconds, and this
         // is the only place in the whole flow where they are free. It also
@@ -552,6 +539,7 @@ final class DictationController {
 
     private func endRecording() {
         guard isRecording else { return }
+        let samples = capture.stop()
         // With the mic, not with the text: transcription and cleanup can take
         // seconds, and there is no reason for the Mac to stay silent through
         // them once nothing is listening.
@@ -563,15 +551,7 @@ final class DictationController {
         overlay?.show(.transcribing, mode: mode)
         menuBar?.setState(.transcribing)
 
-        // Off the main thread, for the same reason the start is: stopping the
-        // engine can block, and this runs a runloop turn after the hotkey tap
-        // callback. A tap the system judges slow gets disabled, and a disabled
-        // tap misses the next key's edges entirely.
-        capture.stopAsync { [weak self] samples in
-            Task { @MainActor [weak self] in
-                self?.transcribe(samples: samples, wasLatched: wasLatched)
-            }
-        }
+        transcribe(samples: samples, wasLatched: wasLatched)
     }
 
     /// The back half of `endRecording`, once the captured audio is in hand.
@@ -810,18 +790,16 @@ final class DictationController {
             overlay = RecordingOverlay(sensitivity: sensitivity)
         }
         overlay?.setSensitivity(sensitivity)
+        do {
+            try capture.start()
+        } catch {
+            FileHandle.standardError.write(Data("preview capture failed: \(error)\n".utf8))
+            return
+        }
         isPreviewing = true
         // Sensitivity is a dictation-side concern and the meter behaves the
         // same either way, so the preview always wears the dictation pill.
         overlay?.show(.recording, mode: .dictate)
-        capture.startAsync { [weak self] error in
-            guard let error else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.isPreviewing else { return }
-                FileHandle.standardError.write(Data("preview capture failed: \(error)\n".utf8))
-                self.endOverlayPreview()
-            }
-        }
     }
 
     private func updateOverlayPreview(sensitivity: Double) {
@@ -832,7 +810,7 @@ final class DictationController {
     private func endOverlayPreview() {
         guard isPreviewing else { return }
         isPreviewing = false
-        capture.stopAsync { _ in }
+        _ = capture.stop()
         overlay?.hide()
         // Put the overlay back the way the settings say it should be — the
         // preview may have created one that shouldn't exist, or changed the

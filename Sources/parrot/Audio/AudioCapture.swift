@@ -37,12 +37,6 @@ final class AudioCapture {
     private var samples: [Float] = []
     private var isRecording = false
     private let lock = NSLock()
-    /// Serializes engine start/stop. `AVAudioEngine.start()` blocks on CoreAudio
-    /// for anywhere from tens of milliseconds to over a second, which is far too
-    /// long for the main thread at the exact moment the user expects the pill.
-    /// A serial queue keeps start/stop ordered even when a recording is stopped
-    /// before its start has finished.
-    private let queue = DispatchQueue(label: "parrot.audio-capture", qos: .userInitiated)
 
     /// Built on first use and kept for the life of the daemon — creating one
     /// per recording added startup latency to every hotkey press. Rebuilt only
@@ -70,28 +64,15 @@ final class AudioCapture {
     }
 
     /// Begin recording. Idempotent — calling while already recording is a no-op.
-    /// Blocks on the engine spin-up; callers on the main thread should prefer
-    /// `startAsync` so the UI can appear while CoreAudio takes its time.
+    ///
+    /// Synchronous on purpose. Opening the microphone off the caller's thread
+    /// was tried and reverted twice over: it let the pill claim to be listening
+    /// before any audio could arrive, so the front of short utterances was lost,
+    /// and the queue hop needed to make it safe blocked the main thread on
+    /// `stop()` — which got the hotkey's event tap disabled by the system for
+    /// being slow, stranding recordings that could then never be ended.
+    /// Callers show the pill *after* this returns, so it never lies.
     func start() throws {
-        try queue.sync { try performStart() }
-    }
-
-    /// Begin recording off the calling thread. `completion` is invoked on the
-    /// capture queue — hop to main before touching UI. A `stop()` racing a
-    /// pending start simply queues behind it, so no audio recorded before the
-    /// stop is lost.
-    func startAsync(completion: @escaping (Error?) -> Void) {
-        queue.async {
-            do {
-                try self.performStart()
-                completion(nil)
-            } catch {
-                completion(error)
-            }
-        }
-    }
-
-    private func performStart() throws {
         guard !isRecording else { return }
 
         let input = engine.inputNode
@@ -162,23 +143,8 @@ final class AudioCapture {
     }
 
     /// Stop recording and return all captured samples (16 kHz mono Float32).
-    ///
-    /// Blocks until any in-flight `startAsync` has finished — which is why the
-    /// daemon must use `stopAsync` instead. Blocking the main thread here got
-    /// the hotkey tap disabled by the system for being too slow, and a tap that
-    /// misses a key's release edge strands the recording open forever.
     @discardableResult
     func stop() -> [Float] {
-        queue.sync { performStop() }
-    }
-
-    /// Stop off the calling thread. `completion` receives the captured samples
-    /// on the capture queue — hop to main before touching UI.
-    func stopAsync(completion: @escaping ([Float]) -> Void) {
-        queue.async { completion(self.performStop()) }
-    }
-
-    private func performStop() -> [Float] {
         guard isRecording else { return [] }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
