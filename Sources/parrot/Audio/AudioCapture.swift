@@ -75,23 +75,88 @@ final class AudioCapture {
     func start() throws {
         guard !isRecording else { return }
 
-        let input = engine.inputNode
-        selectDevice(on: input)
-        let targetFormat = Self.targetFormat
-
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         samples.reserveCapacity(Self.baselineCapacity)
         lock.unlock()
 
+        // Try the chosen microphone, then every other one, rather than giving
+        // up on the first refusal.
+        //
+        // A device that is listed and looks healthy can still refuse to start:
+        // Bluetooth headsets are the common case — AirPods return -10868
+        // (format not supported) whenever the link is in the wrong mode, and
+        // whether they are is not something that can be read ahead of time. The
+        // only reliable test of a microphone is opening it, so an input parrot
+        // cannot open is skipped in favour of one it can. Losing a dictation
+        // because the headset that happened to be default was busy is the exact
+        // failure this exists to prevent.
+        var lastError: Error?
+        for device in candidateDevices() {
+            do {
+                try startEngine(on: device)
+                if device.uid != preferredDeviceUID, lastError != nil {
+                    FileHandle.standardError.write(Data(
+                        "recording from \(device.name) instead — the preferred input wouldn't open\n".utf8
+                    ))
+                }
+                isRecording = true
+                return
+            } catch {
+                lastError = error
+                FileHandle.standardError.write(Data(
+                    "could not open \(device.name): \(error)\n".utf8
+                ))
+            }
+        }
+        throw CaptureError.engineStartFailed(
+            lastError ?? CaptureError.converterCreationFailed
+        )
+    }
+
+    /// UID of the Mac's own microphone — the one input that is always attached
+    /// and never negotiating a radio link.
+    private static let builtInUID = "BuiltInMicrophoneDevice"
+
+    /// The microphone to try, then the fallbacks, in the order worth trying:
+    /// the configured one, the system default, the built-in, then the rest.
+    ///
+    /// The built-in is deliberately ahead of the remainder. What is left over
+    /// is mostly Continuity and virtual devices — an iPhone on the other side
+    /// of the room will happily open and record nothing useful, which is a
+    /// worse outcome than the laptop microphone a foot from your mouth. No
+    /// duplicates: a device that is both configured and default is one try.
+    private func candidateDevices() -> [AudioInputDevice] {
+        let all = AudioDevices.inputs()
+        var ordered: [AudioInputDevice] = []
+        var seen = Set<String>()
+        for device in [
+            AudioDevices.device(uid: preferredDeviceUID ?? ""),
+            AudioDevices.systemDefaultInput(),
+            all.first { $0.uid == Self.builtInUID },
+        ].compactMap({ $0 }) + all where seen.insert(device.uid).inserted {
+            ordered.append(device)
+        }
+        return ordered
+    }
+
+    /// One attempt, on one device. Leaves nothing behind if it fails, so the
+    /// next candidate starts from a clean engine.
+    private func startEngine(on device: AudioInputDevice) throws {
+        let input = engine.inputNode
+        if input.auAudioUnit.deviceID != device.deviceID {
+            try input.auAudioUnit.setDeviceID(device.deviceID)
+        }
+        let targetFormat = Self.targetFormat
+
         // Deliberately `format: nil` — "whatever this bus is actually running".
         //
         // Passing a format read a moment earlier is a crash waiting for a
-        // device change: `selectDevice` reconfigures the input asynchronously,
-        // and a tap whose format no longer matches the node's raises an
-        // Objective-C exception that no Swift `catch` can stop. Asking the node
-        // for its own format cannot mismatch, so this whole class of crash is
-        // gone. The converter is built from the first buffer instead.
+        // device change: setting the device reconfigures the input
+        // asynchronously, and a tap whose format no longer matches the node's
+        // raises an Objective-C exception that no Swift `catch` can stop.
+        // Asking the node for its own format cannot mismatch, so this whole
+        // class of crash is gone. The converter is built from the first buffer.
         input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
             self?.process(buffer: buffer, targetFormat: targetFormat)
         }
@@ -101,29 +166,10 @@ final class AudioCapture {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            throw CaptureError.engineStartFailed(error)
-        }
-
-        isRecording = true
-    }
-
-    /// Point the engine's input at the chosen microphone.
-    ///
-    /// Resolved on every start rather than cached: the device may have been
-    /// unplugged since it was picked, and falling back to the system default is
-    /// a far better answer than refusing to record. Never fatal for the same
-    /// reason — a device that won't take is worth a line in the log, not a lost
-    /// dictation.
-    private func selectDevice(on input: AVAudioInputNode) {
-        let uid = preferredDeviceUID ?? ""
-        let target = AudioDevices.device(uid: uid) ?? AudioDevices.systemDefaultInput()
-        guard let target, input.auAudioUnit.deviceID != target.deviceID else { return }
-        do {
-            try input.auAudioUnit.setDeviceID(target.deviceID)
-        } catch {
-            FileHandle.standardError.write(Data(
-                "could not record from \(target.name): \(error)\n".utf8
-            ))
+            // Without the reset, a half-configured graph from the failed device
+            // is what the next candidate inherits.
+            engine.reset()
+            throw error
         }
     }
 
