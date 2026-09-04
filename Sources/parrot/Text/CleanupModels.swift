@@ -43,7 +43,7 @@ enum CleanupModels {
 
         let models: [Model]
         switch provider {
-        case .apple: return []
+        case .apple, .s1: return []
         case .openai: models = try await openAIModels(from: get(openAIRequest(key: key)))
         case .anthropic: models = try await anthropicModels(from: get(anthropicRequest(key: key)))
         }

@@ -542,7 +542,7 @@ struct Cleanup: ParsableCommand {
         @Argument(help: "The text to clean. Reads stdin when omitted.")
         var text: String?
 
-        @Option(name: .long, help: "Override the provider: apple, anthropic or openai.")
+        @Option(name: .long, help: "Override the provider: apple, s1, anthropic or openai.")
         var provider: String?
 
         @Option(name: .long, help: "Override the model id.")
@@ -553,7 +553,7 @@ struct Cleanup: ParsableCommand {
             if let provider {
                 guard let parsed = LLMProvider(rawValue: provider) else {
                     throw ValidationError(
-                        "Unknown provider '\(provider)'. Use apple, anthropic or openai."
+                        "Unknown provider '\(provider)'. Use apple, s1, anthropic or openai."
                     )
                 }
                 settings.provider = parsed

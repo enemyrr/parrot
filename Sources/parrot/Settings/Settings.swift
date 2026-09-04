@@ -394,6 +394,7 @@ struct ContextSettings: Codable, Equatable {
 
 enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     case apple
+    case s1
     case anthropic
     case openai
 
@@ -402,6 +403,7 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .apple: return "Apple"
+        case .s1: return "s1-mini"
         case .anthropic: return "Anthropic"
         case .openai: return "OpenAI"
         }
@@ -410,6 +412,7 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     var blurb: String {
         switch self {
         case .apple: return "On-device. No key, no network, no cost. Needs macOS 26."
+        case .s1: return "On-device. Cleanup only, and it can't answer back."
         case .anthropic: return "Claude, over the API. Needs a key."
         case .openai: return "GPT, over the API. Needs a key."
         }
@@ -418,7 +421,7 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     /// Nil for providers that run locally.
     var keychainAccount: Keychain.Account? {
         switch self {
-        case .apple: return nil
+        case .apple, .s1: return nil
         case .anthropic: return .anthropic
         case .openai: return .openai
         }
@@ -428,9 +431,28 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     var defaultModel: String? {
         switch self {
         case .apple: return nil
+        case .s1: return S1Variant.english8bit.id
         case .anthropic: return AnthropicCleaner.defaultModel
         case .openai: return OpenAICleaner.defaultModel
         }
+    }
+
+    /// Whether the provider can be asked a question and answer it.
+    ///
+    /// False for s1-mini, which is the whole reason to pick it for cleanup and
+    /// the whole reason squawk can't use it: it was fine-tuned until it could
+    /// only rewrite a transcript, so an instruction reaches it as more text to
+    /// punctuate. The Squawk pane offers the providers this is true of.
+    var followsInstructions: Bool {
+        self != .s1
+    }
+
+    /// Whether cleanup can send it a prompt of the user's own.
+    ///
+    /// s1-mini reads its first line as a fixed control line and everything
+    /// after it as the transcript. There is nowhere for a custom prompt to go.
+    var takesCustomPrompt: Bool {
+        self != .s1
     }
 }
 

@@ -64,7 +64,11 @@ struct SquawkPane: View {
     private var providerSection: some View {
         SettingsSection(header: "Provider", footer: providerFooter) {
             HStack(spacing: 10) {
-                ForEach(LLMProvider.allCases) { provider in
+                // s1-mini is left out rather than shown unavailable: the
+                // others are unavailable until you add a key, which is a thing
+                // you can go and do. Squawk is not a job s1-mini will ever
+                // grow into.
+                ForEach(LLMProvider.allCases.filter(\.followsInstructions)) { provider in
                     ProviderOption(
                         provider: provider,
                         selected: squawk.provider == provider,
@@ -131,7 +135,8 @@ struct SquawkPane: View {
     /// Whether a provider could actually run a squawk right now — the on-device
     /// one needs the OS and Apple Intelligence, the API ones need a key.
     static func isAvailable(_ provider: LLMProvider) -> Bool {
-        provider == .apple ? AppleCleanupAvailability.isAvailable : hasKey(provider)
+        guard provider.followsInstructions else { return false }
+        return provider == .apple ? AppleCleanupAvailability.isAvailable : hasKey(provider)
     }
 
     static func hasKey(_ provider: LLMProvider) -> Bool {

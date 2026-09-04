@@ -7,6 +7,7 @@ struct CleanupPane: View {
     @ObservedObject var store: SettingsStore
     @StateObject private var keys = APIKeyState()
     @StateObject private var models = ModelListState()
+    @StateObject private var s1 = S1ModelState()
 
     private var cleanup: CleanupSettings { store.settings.cleanup }
 
@@ -19,21 +20,25 @@ struct CleanupPane: View {
 
             if cleanup.enabled {
                 providerSection
-                if cleanup.provider == .apple {
-                    appleStatusCard
-                } else {
-                    credentialsCard
+                switch cleanup.provider {
+                case .apple: appleStatusCard
+                case .s1: s1StatusCard
+                case .anthropic, .openai: credentialsCard
                 }
                 tuningCard
-                promptSection
+                if cleanup.provider.takesCustomPrompt {
+                    promptSection
+                }
             }
         }
         .onAppear {
             keys.refresh()
             loadModels()
+            refreshS1()
         }
         .onChange(of: cleanup.enabled) { _, _ in loadModels() }
         .onChange(of: cleanup.provider) { _, _ in loadModels() }
+        .onChange(of: cleanup.model) { _, _ in refreshS1() }
     }
 
     /// Only ask when there is something to ask on behalf of — no cleanup, or an
@@ -48,7 +53,15 @@ struct CleanupPane: View {
             store.settings.cleanup.model = fallback
         }
         models.load(cleanup.provider)
+        refreshS1()
     }
+
+    private func refreshS1() {
+        guard cleanup.provider == .s1, let variant = s1Variant else { return }
+        s1.refresh(variant)
+    }
+
+    private var s1Variant: S1Variant? { S1Variant.find(cleanup.model) }
 
     // MARK: - Mode
 
@@ -119,6 +132,104 @@ struct CleanupPane: View {
 
     private static func isAvailable(_ provider: LLMProvider) -> Bool {
         provider != .apple || AppleCleanupAvailability.isAvailable
+    }
+
+    // MARK: - s1-mini
+
+    /// s1-mini's whole story is on this card: which weights, whether they're on
+    /// the machine yet, and whether they cover the languages you dictate in.
+    /// There is no key and no prompt, so there is nothing else to say.
+    private var s1StatusCard: some View {
+        SettingsCard(header: "On-device model") {
+            SettingsRow(
+                label: "Build",
+                description: s1BuildDescription
+            ) {
+                Picker("", selection: $store.settings.cleanup.model) {
+                    ForEach(S1Variant.all) { variant in
+                        Text(variant.displayName).tag(variant.id)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            SettingsCustomRow(verticalPadding: 12) {
+                HStack(alignment: .top, spacing: 9) {
+                    StatusIndicator(status: s1Status)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(s1Headline)
+                            .font(.system(size: 12, weight: .medium))
+                        Text(s1Detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if case .downloading(let fraction) = s1.phase {
+                            ProgressView(value: fraction)
+                                .progressViewStyle(.linear)
+                                .frame(maxWidth: 220)
+                                .padding(.top, 3)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if s1.phase.needsDownload, let variant = s1Variant {
+                        Button("Download") { s1.fetch(variant) }
+                            .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    private var s1BuildDescription: String {
+        guard let variant = s1Variant else {
+            return "Pick the weights to run. Each is a separate download."
+        }
+        let spoken = LanguageSelection.displayNames(store.settings.languages)
+        if !variant.covers(spoken) {
+            let missing = spoken.filter { !variant.languages.contains($0) }
+            return "⚠ These weights don't cover \(missing.joined(separator: ", ")). "
+                + "Text in it comes back mangled rather than merely uncleaned."
+        }
+        if !variant.official {
+            return "A community fine-tune, not one of Superwhisper's own. "
+                + "\(variant.megabytes) MB."
+        }
+        return "\(variant.megabytes) MB, downloaded once and run on this Mac."
+    }
+
+    private var s1Status: CheckStatus {
+        switch s1.phase {
+        case .ready: return .ok
+        case .failed(let why): return .fail(why)
+        case .idle, .downloading: return .warn(s1Headline)
+        }
+    }
+
+    private var s1Headline: String {
+        switch s1.phase {
+        case .ready: return "s1-mini is ready"
+        case .downloading: return "Downloading the weights"
+        case .idle: return "The weights aren't on this Mac yet"
+        case .failed(let why): return why
+        }
+    }
+
+    private var s1Detail: String {
+        switch s1.phase {
+        case .ready:
+            return "Transcripts are cleaned on this Mac. No key, no network, no "
+                + "per-word cost — and s1-mini can't answer a dictated question "
+                + "by mistake, because it was trained until it couldn't answer at all."
+        case .downloading:
+            return "You can keep using parrot; cleanup falls back to the raw "
+                + "transcript until this finishes."
+        case .idle:
+            return "Download them now, or leave it — the first cleanup pulls them, "
+                + "and until they land the raw transcript is typed instead."
+        case .failed:
+            return "Cleanup falls back to the raw transcript. Try again, or pick "
+                + "another provider."
+        }
     }
 
     /// The row's second line carries the state of the list, so the control
@@ -455,6 +566,70 @@ final class ModelListState: ObservableObject {
     }
 }
 
+/// Tracks whether s1-mini's weights are on the machine, and pulls them when
+/// asked.
+///
+/// Separate from `ModelListState` because the two answer different questions: an
+/// API provider's list is "what could this key reach", which needs the network
+/// and nothing local; s1-mini's is "is 336 MB of weights on this disk", which
+/// needs the disk and nothing else.
+@MainActor
+final class S1ModelState: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case downloading(Double)
+        case ready
+        case failed(String)
+
+        /// Whether the card should offer a button. A failure counts: the retry
+        /// is the same action.
+        var needsDownload: Bool {
+            switch self {
+            case .idle, .failed: return true
+            case .downloading, .ready: return false
+            }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+
+    /// What `phase` currently describes. Switching builds mid-download would
+    /// otherwise report the old one's progress against the new one's name.
+    private var subject: S1Variant?
+
+    func refresh(_ variant: S1Variant) {
+        if case .downloading = phase, subject == variant { return }
+        subject = variant
+        phase = variant.isDownloaded ? .ready : .idle
+    }
+
+    func fetch(_ variant: S1Variant) {
+        subject = variant
+        phase = .downloading(0)
+        Task {
+            do {
+                // The handler runs on whichever queue the downloader is using,
+                // so every report hops back before it touches `phase`.
+                try await S1Runtime.shared.warmUp(variant) { fraction in
+                    Task { @MainActor in
+                        self.set(.downloading(fraction), for: variant)
+                    }
+                }
+                set(.ready, for: variant)
+            } catch {
+                let detail = (error as? CleanerError)?.description ?? "\(error)"
+                set(.failed(detail), for: variant)
+            }
+        }
+    }
+
+    /// Drops anything that arrives for a build the pane has since moved off.
+    private func set(_ phase: Phase, for variant: S1Variant) {
+        guard subject == variant else { return }
+        self.phase = phase
+    }
+}
+
 /// Picks the cleanup model from what the account can actually reach, with the
 /// text field kept as the way out — a model too new for the list endpoint, a
 /// gateway that doesn't implement it, or no key yet all end up here.
@@ -620,6 +795,7 @@ struct ProviderOption: View {
     private var symbol: String {
         switch provider {
         case .apple: return "apple.logo"
+        case .s1: return "cpu"
         case .anthropic: return "cloud"
         case .openai: return "cloud"
         }

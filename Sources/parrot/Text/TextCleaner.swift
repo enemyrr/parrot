@@ -169,8 +169,10 @@ func makeCleaner(for settings: CleanupSettings) -> Result<TextCleaner, CleanerEr
             return .success(AppleFoundationCleaner(prompt: settings.prompt))
         }
         return .failure(.unavailable(
-            "the Apple cleanup provider needs macOS 26 or later; pick Anthropic or OpenAI"
+            "the Apple cleanup provider needs macOS 26 or later; pick s1-mini, Anthropic or OpenAI"
         ))
+    case .s1:
+        return .success(S1Cleaner(model: settings.model))
     case .anthropic:
         return .success(AnthropicCleaner(
             model: settings.model.isEmpty ? AnthropicCleaner.defaultModel : settings.model,

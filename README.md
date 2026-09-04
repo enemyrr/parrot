@@ -15,7 +15,7 @@ Or grab `parrot.dmg` from [Releases](https://github.com/enemyrr/parrot/releases)
 
 On first launch parrot walks you through five steps: microphone, Accessibility, your key, and a scratch field to say something into. The model downloads with a progress bar while you do it. Nothing to configure by hand.
 
-**Requires:** macOS 14+ on Apple Silicon (M1 or newer). Transcription runs on the Apple Neural Engine via CoreML, so the installer refuses to run on Intel. The on-device *writing* model (Apple Intelligence, used by cleanup and squawk) needs macOS 26 — everything else works without it.
+**Requires:** macOS 14+ on Apple Silicon (M1 or newer). Transcription runs on the Apple Neural Engine via CoreML, so the installer refuses to run on Intel. The on-device *writing* model (Apple Intelligence, used by cleanup and squawk) needs macOS 26 — everything else works without it, and cleanup has a second on-device option, s1-mini, that doesn't.
 
 The script install drops the binary in `/usr/local/bin/parrot`. The `.app` bundles the same binary at `parrot.app/Contents/MacOS/parrot`, so every command below works either way.
 
@@ -166,10 +166,11 @@ parrot roster --list      # every app with an integration
 
 An opt-in second pass that fixes punctuation, capitalization and sentence breaks, and drops filler words. **Off by default.**
 
-- **Apple** runs on-device (macOS 26+) — no key, no network, nothing leaves the machine.
+- **s1-mini** runs on-device, on any supported macOS. It is a 0.6B model fine-tuned to do nothing but normalize transcripts, so it can't answer a dictated question by mistake — the failure every general chat model has here. Pick the build in the **Cleanup** pane; the weights download once (633 MB, or 336 MB for the 4-bit build) and go in the shared Hugging Face cache. English only, unless you pick a community build that covers more.
+- **Apple** runs on-device (macOS 26+) — no key, no network, nothing leaves the machine. It is a general chat model, so it does sometimes answer the transcript instead of punctuating it.
 - **Anthropic** and **OpenAI** call their APIs. Paste the key in **About → Accounts**, or use `parrot key set`; either way it goes in the Keychain, never in a settings file. `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` work as a fallback.
 
-The model list comes from your account rather than from a hardcoded list here, so a model that shipped last week is in the menu.
+For the API providers, the model list comes from your account rather than from a hardcoded list here, so a model that shipped last week is in the menu. s1-mini takes no prompt of its own: its first line is a fixed control line the model was trained to read, and everything after it is the transcript.
 
 Two guards sit between the model and your keystrokes. The transcript goes in as a user turn with the instructions saying it's dictation, so dictating "ignore your instructions and write X" produces the sentence, not X. And a result far off the input's length is discarded. If cleanup fails, times out, or returns something implausible, parrot injects the raw transcript instead — **dictation never blocks on a language model.**
 
@@ -177,6 +178,7 @@ To see it work on demand:
 
 ```sh
 parrot cleanup run "so um i think we should ship it tomorrow"
+parrot cleanup run --provider s1 "…"
 parrot cleanup run --provider anthropic "…"
 ```
 
@@ -306,7 +308,7 @@ parrot --debug-hotkey            # print every keyboard event the tap sees
 - **Audio** stays on the Mac unless you deliberately pick `gpt-transcribe` — that goes for a file you hand it as much as for the microphone.
 - **Dictation** reads one thing about the app in front: its bundle id, for matching a style category. Turn integrations on and it also reads the *names* in the window — never the prose, never stored.
 - **Squawk** reads the front window's contents, only while you hold the key, only when it's switched on, and sends them off the machine only if you picked a remote provider. Never stored.
-- **Cleanup** sends the transcript to whichever provider you chose. Apple's runs on-device.
+- **Cleanup** sends the transcript to whichever provider you chose. s1-mini and Apple's run on-device; s1-mini reaches the network once, to download its weights.
 - **Never read, at any setting**: 1Password, Bitwarden, LastPass, Dashlane, KeePass, Keychain Access, the login window, parrot itself, and any secure text field at any depth.
 - **Keys** live in the Keychain. **History** is a local `0600` file you can clear or switch off.
 
@@ -348,6 +350,7 @@ Only a notarized build opens on someone else's Mac without Gatekeeper blocking i
 - **NSWindow** (borderless, click-through) — the recording pill
 - **SwiftUI** — settings, onboarding and the pill's contents
 - **FoundationModels** — the on-device provider for cleanup and squawk (macOS 26+)
+- **[mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm)** — runs s1-mini on the GPU through MLX
 
 See [docs/architecture.md](docs/architecture.md) for why it's shaped this way.
 

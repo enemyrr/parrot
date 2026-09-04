@@ -78,6 +78,12 @@ func makeLLMClient(
         return .failure(.unavailable(
             AppleCleanupAvailability.unavailableReason ?? "the Apple provider is unavailable"
         ))
+    case .s1:
+        // Not an oversight: s1-mini has no instruction-following left to give,
+        // so it would punctuate the question rather than answer it.
+        return .failure(.unavailable(
+            "s1-mini only cleans up transcripts; pick Apple, Anthropic or OpenAI for squawk"
+        ))
     case .anthropic:
         return .success(AnthropicClient(
             model: model.isEmpty ? AnthropicCleaner.defaultModel : model

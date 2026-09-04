@@ -158,6 +158,15 @@ struct SquawkCommand: ParsableCommand {
 }
 
 /// Bridges one async call into a synchronous `ParsableCommand.run`.
+///
+/// Pumps the main run loop while it waits instead of parking the thread on the
+/// semaphore. Work that hops to the main actor — the Hugging Face downloader
+/// reports its progress there — can only run if something is draining the main
+/// run loop, and a thread blocked in `wait()` is not. That deadlocked
+/// `parrot cleanup run` against the on-device model with no output at all.
+///
+/// The semaphore stays as the handoff, so the write in the task still happens
+/// before the read here.
 func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
     let semaphore = DispatchSemaphore(value: 0)
     // `nonisolated(unsafe)` rather than a lock: exactly one write happens
@@ -167,6 +176,9 @@ func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T) ->
         result = await operation()
         semaphore.signal()
     }
-    semaphore.wait()
+    let slice = 0.02
+    while semaphore.wait(timeout: .now() + slice) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(slice))
+    }
     return result!
 }

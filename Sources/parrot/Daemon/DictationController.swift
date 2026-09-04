@@ -359,6 +359,7 @@ final class DictationController {
         case .success(let c):
             cleaner = c
             FileHandle.standardError.write(Data("cleanup: \(c.name)\n".utf8))
+            warmUpS1IfNeeded()
             // `makeCleaner` defers key and model-availability checks to each
             // request, so a cleaner that will fail every dictation still builds
             // fine here. Doctor knows the difference; the log should say so
@@ -370,6 +371,20 @@ final class DictationController {
             // Not fatal — dictation still works, just without cleanup.
             cleaner = nil
             FileHandle.standardError.write(Data("cleanup disabled — \(error)\n".utf8))
+        }
+    }
+
+    /// Loads s1-mini's weights in the background so the first dictation after a
+    /// settings change isn't the one that waits for them.
+    ///
+    /// Failures are silent on purpose: the download retries on the next
+    /// dictation, and until it lands `cleanWithFallback` types the raw
+    /// transcript. Nothing here is worth interrupting someone for.
+    private func warmUpS1IfNeeded() {
+        guard settings.cleanup.provider == .s1 else { return }
+        let variant = S1Variant.resolve(settings.cleanup.model)
+        Task.detached(priority: .utility) {
+            try? await S1Runtime.shared.warmUp(variant)
         }
     }
 

@@ -233,13 +233,41 @@ enum DoctorReport {
             }
             return Check(
                 kind: .cleanup, name: name, status: .warn(reason),
-                remediation: "Switch to Anthropic or OpenAI, or turn cleanup off."
+                remediation: "Switch to s1-mini, Anthropic or OpenAI, or turn cleanup off."
             )
+        case .s1:
+            return checkS1(settings)
         case .anthropic:
             return checkAPIKey(.anthropic)
         case .openai:
             return checkAPIKey(.openai)
         }
+    }
+
+    /// s1-mini needs no key and no network once its weights are on disk, so the
+    /// only thing worth checking is that the weights cover what you speak. A
+    /// language the model was never trained on comes back mangled, and that
+    /// reads as the dictation itself having failed.
+    static func checkS1(_ settings: Settings) -> Check {
+        let name = "Cleanup"
+        guard let variant = S1Variant.find(settings.cleanup.model) else {
+            return Check(
+                kind: .cleanup, name: name,
+                status: .warn("\(settings.cleanup.model) isn't a known s1-mini build"),
+                remediation: "Pick one from the list in the Cleanup tab."
+            )
+        }
+        let spoken = LanguageSelection.displayNames(settings.languages)
+        guard variant.covers(spoken) else {
+            let missing = spoken.filter { !variant.languages.contains($0) }
+            return Check(
+                kind: .cleanup, name: name,
+                status: .warn("\(variant.displayName) doesn't cover \(missing.joined(separator: ", "))"),
+                remediation: "Pick a build that covers it in the Cleanup tab, "
+                    + "or switch provider."
+            )
+        }
+        return Check(kind: .cleanup, name: name, status: .ok, remediation: nil)
     }
 
     /// Squawk is opt-in too, so "off" is a pass. Two ways for it to be on and
@@ -266,6 +294,12 @@ enum DoctorReport {
             return Check(
                 kind: .squawk, name: name, status: .warn(reason),
                 remediation: "Switch to Anthropic or OpenAI in the Squawk tab."
+            )
+        case .s1:
+            return Check(
+                kind: .squawk, name: name,
+                status: .warn("s1-mini can only clean up transcripts"),
+                remediation: "Pick Apple, Anthropic or OpenAI in the Squawk tab."
             )
         case .anthropic:
             return checkAPIKey(.anthropic, kind: .squawk, name: name)
