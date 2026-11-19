@@ -41,6 +41,22 @@ echo "==> assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$APP_NAME"
+
+# SwiftPM puts each dependency's resources in a .bundle beside the binary, and
+# the binary looks for them in Contents/Resources once it is inside an app.
+# MLX keeps every Metal kernel it has in one of these; without it, cleanup on
+# the on-device model dies at the first GPU call with "failed to load the
+# default metallib".
+for RESOURCE_BUNDLE in "$(dirname "$BIN")"/*.bundle; do
+  [[ -e "$RESOURCE_BUNDLE" ]] || continue
+  cp -R "$RESOURCE_BUNDLE" "$APP/Contents/Resources/"
+done
+
+# Debug symbols are half the binary and no use in a shipped app — a release
+# build is 54 MB with them and 28 MB without. Before signing, because changing
+# a byte afterwards invalidates the signature.
+strip -S -x "$APP/Contents/MacOS/$APP_NAME"
+
 sed "s/__VERSION__/$VERSION/g" Resources/Info.plist > "$APP/Contents/Info.plist"
 swift scripts/make-icon.swift "$APP/Contents/Resources/$APP_NAME.icns" >/dev/null
 

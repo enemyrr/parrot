@@ -93,23 +93,11 @@ final class S1CleanerTests: XCTestCase {
 
     // MARK: - Provider wiring
 
-    /// The reason to have s1-mini at all is that it can't answer a question,
-    /// which is also the reason squawk can't use it.
-    func testS1IsNotOfferedForSquawk() {
-        XCTAssertFalse(LLMProvider.s1.followsInstructions)
+    /// s1-mini reads its first line as a fixed control line, and it runs on
+    /// device, so it takes neither a custom prompt nor a key.
+    func testS1TakesNoPromptAndNoKey() {
         XCTAssertFalse(LLMProvider.s1.takesCustomPrompt)
         XCTAssertNil(LLMProvider.s1.keychainAccount)
-        for other in LLMProvider.allCases where other != .s1 {
-            XCTAssertTrue(other.followsInstructions, "\(other)")
-        }
-    }
-
-    func testMakingASquawkClientFromS1Fails() {
-        switch makeLLMClient(provider: .s1, model: "") {
-        case .success: XCTFail("s1-mini should not build a squawk client")
-        case .failure(let error):
-            XCTAssertTrue("\(error)".contains("clean"), "\(error)")
-        }
     }
 
     private func context(tone: Tone) -> CleanupContext {

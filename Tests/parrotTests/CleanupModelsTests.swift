@@ -120,3 +120,37 @@ final class CleanupModelsTests: XCTestCase {
         XCTAssertNil(CleanupModels.Cache.load(.openai, key: "sk-one"))
     }
 }
+
+/// Reasoning tokens are billed against `max_output_tokens` and spent before the
+/// answer, so getting the headroom wrong returns an empty reply rather than a
+/// short one.
+final class OpenAIBudgetTests: XCTestCase {
+    /// The regression. "Not set" omits the `reasoning` parameter, which means
+    /// the model's *default* effort — not "off" — so a reasoning model reasons
+    /// anyway. Reserving nothing here made every long dictation come back
+    /// `incomplete: max_output_tokens` with nothing written.
+    func testUnsetEffortStillReservesHeadroom() {
+        XCTAssertGreaterThan(OpenAIBudget.reasoningHeadroom(effort: ""), 0)
+    }
+
+    /// Minimal still emits reasoning tokens — fewer, not none.
+    func testMinimalReservesSomething() {
+        XCTAssertGreaterThan(OpenAIBudget.reasoningHeadroom(effort: "minimal"), 0)
+    }
+
+    func testHeadroomGrowsWithEffort() {
+        let minimal = OpenAIBudget.reasoningHeadroom(effort: "minimal")
+        let low = OpenAIBudget.reasoningHeadroom(effort: "low")
+        let high = OpenAIBudget.reasoningHeadroom(effort: "high")
+        XCTAssertLessThan(minimal, low)
+        XCTAssertLessThan(low, high)
+    }
+
+    /// An unrecognised value must not fall through to zero.
+    func testUnknownEffortIsTreatedAsTheDefault() {
+        XCTAssertEqual(
+            OpenAIBudget.reasoningHeadroom(effort: "banana"),
+            OpenAIBudget.reasoningHeadroom(effort: "")
+        )
+    }
+}

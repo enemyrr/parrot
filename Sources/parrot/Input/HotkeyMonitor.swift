@@ -3,24 +3,18 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Watches the hotkeys (default: Fn to dictate, ⌃ to squawk) and turns key
-/// edges into recording events.
+/// Watches the hotkey (default: Fn) and turns key edges into recording events.
 ///
-/// Two ways to start either one:
+/// Two ways to start a recording:
 ///   - **Hold** the key — push-to-talk. `.begin` on press, `.end` on release.
 ///   - **Double-tap** it — hands-free. Recording continues until the next tap.
-///
-/// One tap serves every binding. A second `CGEventTap` would double the traffic
-/// through the callback for every keystroke on the system, and the two keys
-/// share a state machine anyway: only one recording can be live at a time, so
-/// whichever key started it is the only one that can end it.
 ///
 /// Requires Accessibility permission. If the tap fails to register, callers
 /// will see an error from `start()`.
 final class HotkeyMonitor {
     enum Event: Equatable {
-        /// Start capturing, in this mode.
-        case begin(DictationMode)
+        /// Start capturing.
+        case begin
         /// Still capturing, now hands-free — no need to keep holding.
         case latched
         /// Stop capturing and transcribe.
@@ -53,11 +47,10 @@ final class HotkeyMonitor {
         case latched
     }
 
-    /// One hotkey, pre-chewed into the two scalars the tap callback compares
+    /// The hotkey, pre-chewed into the two scalars the tap callback compares
     /// against. Doing this per event meant rebuilding `CGEventFlags` from the
     /// modifier set for every keystroke typed anywhere on the system.
     private struct Binding {
-        let mode: DictationMode
         let hotkey: Hotkey
         /// Flags of a bare-modifier hotkey. Empty for a key-based one.
         let modifierMask: CGEventFlags
@@ -72,8 +65,7 @@ final class HotkeyMonitor {
         /// waiting — so it begins on the raw edge and keeps its zero latency.
         let needsArming: Bool
 
-        init(mode: DictationMode, hotkey: Hotkey) {
-            self.mode = mode
+        init(hotkey: Hotkey) {
             self.hotkey = hotkey
             self.modifierMask = hotkey.isBareModifier ? hotkey.modifiers.cgFlags : []
             self.keyCode = hotkey.keyCode.map(Int64.init)
@@ -99,15 +91,9 @@ final class HotkeyMonitor {
         return mask
     }
 
-    /// The union — one tap serves every binding, so it has to ask for anything
-    /// any of them needs.
-    static func eventMask(for hotkeys: [Hotkey]) -> CGEventMask {
-        hotkeys.reduce(0) { $0 | eventMask(for: $1) }
-    }
+    var eventMask: CGEventMask { Self.eventMask(for: binding.hotkey) }
 
-    var eventMask: CGEventMask { Self.eventMask(for: bindings.map(\.hotkey)) }
-
-    private let bindings: [Binding]
+    private let binding: Binding
     private let debug: Bool
     private let config: LatchSettings
     /// How long a chord-capable modifier must stay down, alone, before
@@ -122,13 +108,8 @@ final class HotkeyMonitor {
     private var runLoopSource: CFRunLoopSource?
 
     private var state: State = .idle
-    /// Physical key state, per binding. One flag no longer does: Fn and ⌃ can
-    /// be held at the same time, and each needs its own edges tracked or the
-    /// second one down would look like the first one released.
-    private var pressed: Set<DictationMode> = []
-    /// Which binding owns the session in flight. Only meaningful when `state`
-    /// isn't `.idle`, and only that binding's key can end it.
-    private var activeMode: DictationMode = .dictate
+    /// Physical key state.
+    private var pressed = false
     /// Fires if no second tap arrives; resolves the ambiguous quick release.
     private var doubleTapTimer: DispatchSourceTimer?
     /// Resolves `.arming` into a real hold.
@@ -143,24 +124,15 @@ final class HotkeyMonitor {
     static let defaultArmMs = 250
 
     init(
-        hotkeys: [(DictationMode, Hotkey)],
-        config: LatchSettings = .default,
-        debug: Bool = false,
-        armMs: Int = defaultArmMs
-    ) {
-        self.bindings = hotkeys.map(Binding.init(mode:hotkey:))
-        self.config = config
-        self.debug = debug
-        self.armMs = armMs
-    }
-
-    convenience init(
         hotkey: Hotkey = .fn,
         config: LatchSettings = .default,
         debug: Bool = false,
         armMs: Int = defaultArmMs
     ) {
-        self.init(hotkeys: [(.dictate, hotkey)], config: config, debug: debug, armMs: armMs)
+        self.binding = Binding(hotkey: hotkey)
+        self.config = config
+        self.debug = debug
+        self.armMs = armMs
     }
 
     func start(onEvent: @escaping (Event) -> Void) throws {
@@ -223,7 +195,7 @@ final class HotkeyMonitor {
         runLoopSource = nil
         onEvent = nil
         state = .idle
-        pressed = []
+        pressed = false
     }
 
     /// The system disables a tap whose callback was too slow, or that it saw
@@ -244,16 +216,16 @@ final class HotkeyMonitor {
     /// started can never be ended by anything — the microphone stays open for
     /// the life of the daemon. Reading the live flags is the only way back.
     private func resyncPressedState() {
-        let live = CGEventSource.flagsState(.combinedSessionState)
-        for binding in bindings where binding.keyCode == nil {
-            setPressed(binding.mode, live.contains(binding.modifierMask))
+        guard binding.keyCode != nil else {
+            let live = CGEventSource.flagsState(.combinedSessionState)
+            setPressed(live.contains(binding.modifierMask))
+            return
         }
-        // A key-based hotkey has no flag to read back. If one was mid-session
+        // A key-based hotkey has no flag to read back. If it was mid-session
         // when the tap died, its keyUp is gone for good, so cut it loose rather
         // than leave it recording forever.
-        if case .idle = state {} else if bindings.first(where: { $0.mode == activeMode })?.keyCode != nil {
-            finish(.cancelled)
-        }
+        if case .idle = state { return }
+        finish(.cancelled)
     }
 
     /// Whether an event is worth handing to the state machine.
@@ -269,21 +241,19 @@ final class HotkeyMonitor {
         case .keyDown:
             if keycode == Self.escapeKeyCode { return true }
             // While a bare modifier is held down, every keystroke matters —
-            // it's what tells ⌃C apart from a squawk. Only while it is *held*,
-            // so this costs nothing when idle and nothing hands-free.
+            // it's what tells ⌃C apart from a dictation. Only while it is
+            // *held*, so this costs nothing when idle and nothing hands-free.
             if abortsOnKeystroke { return true }
             // `!pressed` also swallows auto-repeat, which fires keyDown a dozen
             // times a second for as long as the key is held — exactly the case
             // push-to-talk puts it in.
-            return bindings.contains { $0.keyCode == keycode && !pressed.contains($0.mode) }
+            return binding.keyCode == keycode && !pressed
         case .keyUp:
-            return bindings.contains { $0.keyCode == keycode && pressed.contains($0.mode) }
+            return binding.keyCode == keycode && pressed
         case .flagsChanged:
             // Only the edges of a bare modifier's own flag matter.
-            return bindings.contains { binding in
-                guard binding.keyCode == nil else { return false }
-                return flags.contains(binding.modifierMask) != pressed.contains(binding.mode)
-            }
+            guard binding.keyCode == nil else { return false }
+            return flags.contains(binding.modifierMask) != pressed
         default:
             return false
         }
@@ -300,7 +270,7 @@ final class HotkeyMonitor {
     private var abortsOnKeystroke: Bool {
         switch state {
         case .holding, .arming:
-            return bindings.first { $0.mode == activeMode }?.keyCode == nil
+            return binding.keyCode == nil
         default:
             return false
         }
@@ -315,7 +285,7 @@ final class HotkeyMonitor {
                 ))
         }
 
-        let isHotkeyKey = bindings.contains { $0.keyCode == keycode }
+        let isHotkeyKey = binding.keyCode == keycode
 
         if type == .keyDown, !isHotkeyKey {
             // Escape cancels — unless it *is* a hotkey, in which case pressing
@@ -339,85 +309,65 @@ final class HotkeyMonitor {
 
         switch type {
         case .flagsChanged:
-            // Every bare binding re-reads the same flags: one event can move
-            // two of them, and a press of the second must not be mistaken for
-            // a release of the first.
-            for binding in bindings where binding.keyCode == nil {
-                setPressed(binding.mode, flags.contains(binding.modifierMask))
-            }
+            guard binding.keyCode == nil else { return }
+            setPressed(flags.contains(binding.modifierMask))
         case .keyDown:
-            guard let binding = bindings.first(where: { $0.keyCode == keycode }) else { return }
+            guard isHotkeyKey else { return }
             // The modifiers have to be down *with* the key. Checked only on the
             // way down: releasing ⌃ before Space is a normal way to let go of
             // ⌃Space, and it must not strand a recording.
             guard HotkeyModifiers(cgFlags: flags).isSuperset(of: binding.hotkey.modifiers)
             else { return }
-            setPressed(binding.mode, true)
+            setPressed(true)
         case .keyUp:
-            guard let binding = bindings.first(where: { $0.keyCode == keycode }) else { return }
-            setPressed(binding.mode, false)
+            guard isHotkeyKey else { return }
+            setPressed(false)
         default:
             break
         }
     }
 
-    private func setPressed(_ mode: DictationMode, _ isDown: Bool) {
-        guard pressed.contains(mode) != isDown else { return }
-        if isDown {
-            pressed.insert(mode)
-            handlePress(mode)
-        } else {
-            pressed.remove(mode)
-            handleRelease(mode)
-        }
+    private func setPressed(_ isDown: Bool) {
+        guard pressed != isDown else { return }
+        pressed = isDown
+        isDown ? handlePress() : handleRelease()
     }
 
     // MARK: - State machine
 
-    /// A press only matters if nothing is running, or if it belongs to the
-    /// session that is. Reaching for the other key mid-recording does nothing
-    /// at all — the alternative is switching modes on audio already captured
-    /// under the first one.
-    private func handlePress(_ mode: DictationMode) {
+    private func handlePress() {
         switch state {
         case .idle:
-            activeMode = mode
-            if bindings.first(where: { $0.mode == mode })?.needsArming == true, armMs > 0 {
+            if binding.needsArming, armMs > 0 {
                 // Don't begin yet — this press is more likely the ⌃ of a ⌃C
                 // than a dictation. The arming timer resolves it either way.
                 state = .arming(since: Date())
                 startArmingTimer()
             } else {
                 state = .holding(since: Date())
-                onEvent?(.begin(mode))
+                onEvent?(.begin)
             }
 
-        case .latched where mode == activeMode:
+        case .latched:
             // Second tap of hands-free mode: stop and transcribe.
             finish(.end)
 
-        case .awaitingSecondTap(let begun) where mode == activeMode:
+        case .awaitingSecondTap(let begun):
             // The tap we were waiting for. A first tap short enough to beat
             // the arming delay never opened the mic, so open it now.
             cancelDoubleTapTimer()
             state = .latched
             armMaxDurationTimer()
-            if !begun { onEvent?(.begin(activeMode)) }
+            if !begun { onEvent?(.begin) }
             onEvent?(.latched)
 
         default:
-            // The other mode's key during a live session, or a repeat that
-            // `pressed` should already have deduped.
+            // A repeat that `pressed` should already have deduped.
             break
         }
     }
 
-    private func handleRelease(_ mode: DictationMode) {
-        guard mode == activeMode else {
-            // The other mode's key. Nothing to do.
-            return
-        }
-
+    private func handleRelease() {
         switch state {
         case .arming:
             // Released before the mic ever opened. With latch on it may still
@@ -450,6 +400,21 @@ final class HotkeyMonitor {
         default:
             // The key that stopped a hands-free recording, or the second
             // tap's release. Nothing to do.
+            break
+        }
+    }
+
+    /// The overlay's Cancel button. Ends whatever Escape would end.
+    func cancel() {
+        handleEscape()
+    }
+
+    /// The overlay's Stop button. Ends a live recording as the hotkey would.
+    func end() {
+        switch state {
+        case .holding, .latched, .awaitingSecondTap(begun: true):
+            finish(.end)
+        case .idle, .arming, .awaitingSecondTap:
             break
         }
     }
@@ -492,7 +457,7 @@ final class HotkeyMonitor {
             // Held alone past the delay — it's a dictation. `since` stays the
             // physical press, so tap-vs-hold on release measures the real hold.
             self.state = .holding(since: since)
-            self.onEvent?(.begin(self.activeMode))
+            self.onEvent?(.begin)
         }
         timer.resume()
         armingTimer = timer

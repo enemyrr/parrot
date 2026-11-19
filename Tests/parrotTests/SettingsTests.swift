@@ -23,8 +23,6 @@ final class SettingsCodingTests: XCTestCase {
         original.shortcuts = [
             TextShortcut(trigger: "my email shortcut", expansion: "andreas@ribban.co")
         ]
-        original.squawk.enabled = true
-        original.squawk.hotkey = .control
 
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(Settings.self, from: data)
@@ -61,33 +59,41 @@ final class SettingsCodingTests: XCTestCase {
         XCTAssertEqual(settings.model, Settings.default.model)
     }
 
-    // MARK: - Style moving out of squawk
+    // MARK: - The removed squawk key
 
-    /// The upgrade path. "About you" and the per-app profiles used to be
-    /// squawk's; a blob written before they moved has no `style` key, and
-    /// reading them back out of `squawk` is the difference between keeping what
-    /// someone wrote and silently resetting it.
+    /// Squawk is gone, but blobs written while it existed still carry its key.
+    /// It must be ignored, not fail the decode and reset everything else.
+    func testStoredSquawkKeyIsIgnored() throws {
+        let settings = try decode("""
+            {"hotkey":"option","squawk":{"enabled":true,"hotkey":"control","provider":"openai",
+              "context":{"readWindow":true}},"style":{"about":"I'm Andreas.","tone":"casual"}}
+            """)
+        XCTAssertEqual(settings.hotkey, .option)
+        XCTAssertEqual(settings.style.fallback.tone, .casual)
+    }
+
+    /// The upgrade path. The per-app profiles used to live inside `squawk`; a
+    /// blob written before they moved has no `style` key, and reading them back
+    /// out of there is the difference between keeping what someone wrote and
+    /// silently resetting it.
     func testStoredStyleIsReadOutOfTheOldSquawkShape() throws {
         let settings = try decode("""
             {"squawk":{"enabled":true,"about":"I'm Andreas.","profiles":[
               {"name":"Mail","bundleIDs":["com.apple.mail"],"instructions":"Sign off."}
             ]}}
             """)
-        XCTAssertEqual(settings.style.about, "I'm Andreas.")
         // Each old profile becomes a category, and the catch-all is added
         // behind them so something still answers for every other app.
         XCTAssertEqual(settings.style.categories.map(\.name), ["Mail", "Other"])
         XCTAssertEqual(settings.style.category(for: "com.apple.mail").trimmedInstructions, "Sign off.")
-        XCTAssertTrue(settings.squawk.enabled)
     }
 
-    /// A blob that already has `style` must not have the legacy path stomp it —
-    /// the two keys coexist for exactly one launch.
+    /// A blob that already has `style` must not have the legacy path stomp it.
     func testStoredStyleWinsOverTheLegacyShape() throws {
         let settings = try decode("""
-            {"squawk":{"about":"old"},"style":{"about":"new","tone":"casual"}}
+            {"squawk":{"profiles":[{"name":"Mail"}]},"style":{"tone":"casual"}}
             """)
-        XCTAssertEqual(settings.style.about, "new")
+        XCTAssertEqual(settings.style.categories.count, 1)
         XCTAssertEqual(settings.style.fallback.tone, .casual)
     }
 
@@ -101,9 +107,8 @@ final class SettingsCodingTests: XCTestCase {
 
     func testStyleRoundTrips() throws {
         var original = Settings.default
-        original.style.categories[0].tone = .formal
-        original.style.categories[0].length = .thorough
-        original.style.about = "Short and direct."
+        original.style.categories[0].tone = .casual
+        original.style.categories[0].instructions = "Short and direct."
 
         let data = try JSONEncoder().encode(original)
         XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: data), original)
@@ -299,7 +304,7 @@ final class LegacyConfigMigrationTests: XCTestCase {
     }
 
     func testRetiredModelIDsResolveToTheirReplacement() {
-        XCTAssertEqual(migrate(#"model = "whisper-large-v3-turbo""#).model, "parakeet-v3")
+        XCTAssertEqual(migrate(#"model = "whisper-large-v3-turbo""#).model, "parakeet-ultra")
     }
 
     /// The old file accepted spellings the picker no longer offers.

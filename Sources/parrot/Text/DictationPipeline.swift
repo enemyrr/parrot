@@ -29,8 +29,7 @@ struct DictationPipeline {
     /// the prompt — see `CleanupPrompt.instructions`.
     let style: StyleSettings
     /// Which app the text is headed for, captured when the key went down. The
-    /// id only: dictation never reads what is in the window, which is the whole
-    /// difference between it and squawk.
+    /// id only: dictation never reads what is in the window.
     let bundleID: String?
     let store: TranscriptStore?
     /// Passed to the cleaner so it doesn't "correct" one of your
@@ -44,9 +43,10 @@ struct DictationPipeline {
     let stats: StatsStore?
     let modelID: String
 
-    /// Returns the text to inject, or nil if transcription failed or produced
-    /// nothing (Parakeet returns empty for silence rather than inventing words).
-    func process(samples: [Float], seconds: Double, latched: Bool) async -> String? {
+    /// Returns the text to inject, or nil if transcription produced nothing
+    /// (Parakeet returns empty for silence rather than inventing words).
+    /// Throws, after logging, if transcription failed.
+    func process(samples: [Float], seconds: Double, latched: Bool) async throws -> String? {
         let started = Date()
         let raw: String
         do {
@@ -54,7 +54,7 @@ struct DictationPipeline {
         } catch {
             let detail = (error as? TranscriberError)?.description ?? "\(error)"
             FileHandle.standardError.write(Data("transcription failed: \(detail)\n".utf8))
-            return nil
+            throw error
         }
 
         let elapsed = Date().timeIntervalSince(started)
@@ -116,7 +116,8 @@ struct DictationPipeline {
             model: modelID,
             seconds: seconds,
             latched: latched,
-            cleaned: wasCleaned
+            cleaned: wasCleaned,
+            app: bundleID
         ))
 
         stats?.record(

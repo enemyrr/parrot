@@ -6,7 +6,11 @@ extension TranscriptionModel {
     /// id as a string so the model list stays engine-agnostic; this is the one
     /// place that string is turned back into a FluidAudio type.
     var asrVersion: AsrModelVersion {
-        (engineModelID ?? "").hasSuffix("v2") ? .v2 : .v3
+        switch engineModelID {
+        case "parakeet-tdt-0.6b-v2": .v2
+        case "parakeet-ultra": .ultra
+        default: .v3
+        }
     }
 
     var cacheDirectory: URL {

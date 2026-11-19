@@ -2,69 +2,52 @@ import Foundation
 
 /// How you want to sound, per kind of writing.
 ///
-/// Style used to be one tone and one length for everything, with a list of
-/// per-app notes bolted on the side. That is the wrong shape: the tone you want
-/// in Mail is not the tone you want in Slack, and a single global tone made the
-/// per-app notes carry the whole difference in prose. So the category *is* the
-/// setting — a name, the apps it claims, and its own tone, length and notes.
+/// Style used to be one tone for everything, with a list of per-app notes
+/// bolted on the side. That is the wrong shape: the tone you want in Mail is
+/// not the tone you want in Slack, and a single global tone made the per-app
+/// notes carry the whole difference in prose. So the category *is* the
+/// setting — a name, the apps it claims, and its own tone and notes.
 ///
-/// Each knob says which of the two paths it reaches:
-///
-/// - **Tone** reaches both dictation and squawk. Cleanup owns punctuation and
-///   casing, so a tone can ask it for exclamation marks or for none — but never
-///   for different words.
-/// - **Length** and **About you** reach squawk only. Cleanup repairs a
-///   transcript; it does not get to decide how much you meant to say, or to
-///   know who you are.
-/// - **Notes** reach both, fenced the same way tone is.
+/// Both reach cleanup. Cleanup owns punctuation and casing, so a tone can ask
+/// it for exclamation marks or for none — but never for different words.
+/// Notes are fenced the same way.
 struct StyleSettings: Codable, Equatable {
     /// Ordered as the tabs are. Exactly one is the fallback, and it is last —
     /// see `StyleCategory.isFallback`.
     var categories: [StyleCategory]
-    /// Who you are, in your words. Global, because it is the one thing about
-    /// your writing that doesn't change with the app you're in. Squawk only,
-    /// which is why it is edited on the Squawk pane rather than here.
-    var about: String
 
-    static let `default` = StyleSettings(
-        categories: StyleCategory.starters,
-        about: ""
-    )
+    static let `default` = StyleSettings(categories: StyleCategory.starters)
 
-    init(categories: [StyleCategory], about: String) {
+    init(categories: [StyleCategory]) {
         self.categories = categories
-        self.about = about
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = StyleSettings.default
-        about = try c.decodeIfPresent(String.self, forKey: .about) ?? d.about
         if let stored = try c.decodeIfPresent([StyleCategory].self, forKey: .categories) {
             categories = StyleSettings.normalized(stored)
         } else {
-            // A blob from before categories existed: one tone and one length
-            // for everything, plus a list of per-app profiles. Every profile
-            // becomes a category carrying that same tone and length, so the
-            // upgrade changes nothing about how anything is written — it only
-            // makes each of them editable on its own from here on.
+            // A blob from before categories existed: one tone for everything,
+            // plus a list of per-app profiles. Every profile becomes a category
+            // carrying that same tone, so the upgrade changes nothing about how
+            // anything is written — it only makes each of them editable on its
+            // own from here on.
             let legacy = try LegacyStyleShape(from: decoder)
             categories = StyleSettings.migrating(
                 tone: legacy.tone ?? .formal,
-                length: legacy.length ?? .natural,
                 profiles: legacy.profiles ?? []
             )
         }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case categories, about
+        case categories
     }
 
     // MARK: - Matching
 
     /// The category to write with. Never nil: an app nothing claims is what the
-    /// fallback is for, so every call site gets a tone and a length rather than
+    /// fallback is for, so every call site gets a tone rather than
     /// an optional it has to invent a default for.
     func category(for bundleID: String?) -> StyleCategory {
         guard let bundleID,
@@ -106,11 +89,10 @@ struct StyleSettings: Codable, Equatable {
         return claimed + [fallbacks.first ?? .fallbackStarter]
     }
 
-    /// Legacy profiles, one category each, all sharing the tone and length that
-    /// used to be global.
+    /// Legacy profiles, one category each, all sharing the tone that used to be
+    /// global.
     static func migrating(
         tone: Tone,
-        length: Length,
         profiles: [LegacyProfile]
     ) -> [StyleCategory] {
         // Someone who never opened the old pane gets the new starters, not four
@@ -121,14 +103,12 @@ struct StyleSettings: Codable, Equatable {
             return StyleCategory.starters.map { category in
                 var carried = category
                 carried.tone = tone
-                carried.length = length
                 return carried
             }
         }
         guard !profiles.isEmpty else {
             var fallback = StyleCategory.fallbackStarter
             fallback.tone = tone
-            fallback.length = length
             return [fallback]
         }
         let carried = profiles.map { profile in
@@ -137,7 +117,6 @@ struct StyleSettings: Codable, Equatable {
                 symbol: StyleCategory.suggestedSymbol(for: profile.name ?? ""),
                 bundleIDs: profile.bundleIDs ?? [],
                 tone: tone,
-                length: length,
                 // A profile switched off used to match nothing. There is no
                 // off switch any more, so an empty note is how it keeps
                 // saying nothing — the apps stay, which is the part that was
@@ -147,7 +126,6 @@ struct StyleSettings: Codable, Equatable {
         }
         var fallback = StyleCategory.fallbackStarter
         fallback.tone = tone
-        fallback.length = length
         return carried + [fallback]
     }
 }
@@ -158,8 +136,8 @@ struct StyleSettings: Codable, Equatable {
 ///
 /// The unit the whole pane is organised around — a tab, with everything about
 /// that kind of writing under it. Everything here is per-category on purpose:
-/// the point of separating Mail from Slack is that they disagree about tone and
-/// length, not only about a paragraph of notes.
+/// the point of separating Mail from Slack is that they disagree about tone,
+/// not only about a paragraph of notes.
 struct StyleCategory: Codable, Equatable, Identifiable {
     var id: UUID
     /// The tab's label, and what the model is told it is writing for.
@@ -171,7 +149,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
     /// allowed so `com.google.Chrome*` catches the helper processes too.
     var bundleIDs: [String]
     var tone: Tone
-    var length: Length
     /// The small specific habits: sign-offs, words to avoid, names to keep.
     var instructions: String
     /// The catch-all, for apps no other category claims.
@@ -187,7 +164,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
         symbol: String,
         bundleIDs: [String],
         tone: Tone = .formal,
-        length: Length = .natural,
         instructions: String = "",
         isFallback: Bool = false
     ) {
@@ -196,7 +172,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
         self.symbol = symbol
         self.bundleIDs = bundleIDs
         self.tone = tone
-        self.length = length
         self.instructions = instructions
         self.isFallback = isFallback
     }
@@ -208,7 +183,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
         symbol = try c.decodeIfPresent(String.self, forKey: .symbol) ?? StyleCategory.defaultSymbol
         bundleIDs = try c.decodeIfPresent([String].self, forKey: .bundleIDs) ?? []
         tone = try c.decodeIfPresent(Tone.self, forKey: .tone) ?? .formal
-        length = try c.decodeIfPresent(Length.self, forKey: .length) ?? .natural
         instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
         isFallback = try c.decodeIfPresent(Bool.self, forKey: .isFallback) ?? false
     }
@@ -251,7 +225,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
                 "com.superhuman.mail",
             ],
             tone: .formal,
-            length: .natural,
             instructions: "Full sentences. Keep the greeting and sign off the way the thread "
                 + "does. Don't restate the question you're answering."
         ),
@@ -260,7 +233,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
             symbol: "bubble.left.and.bubble.right",
             bundleIDs: ["com.tinyspeck.slackmacgap", "com.microsoft.teams2", "com.hnc.Discord"],
             tone: .casual,
-            length: .natural,
             instructions: "Short and direct, one paragraph. No greeting. Threads are informal — "
                 + "write the way the channel does."
         ),
@@ -269,7 +241,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
             symbol: "message",
             bundleIDs: ["com.apple.MobileSMS", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram"],
             tone: .casual,
-            length: .direct,
             instructions: "One short message. No greeting, no sign-off, no subject line. "
                 + "Match the casing and punctuation of the conversation, including lowercase."
         ),
@@ -284,7 +255,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
             symbol: "square.grid.2x2",
             bundleIDs: [],
             tone: .formal,
-            length: .natural,
             instructions: "",
             isFallback: true
         )
@@ -318,7 +288,6 @@ struct StyleCategory: Codable, Equatable, Identifiable {
 /// upgrade and never written back.
 private struct LegacyStyleShape: Decodable {
     let tone: Tone?
-    let length: Length?
     let profiles: [LegacyProfile]?
 }
 
@@ -377,7 +346,7 @@ struct LegacyProfile: Decodable {
 
 // MARK: - Tone
 
-/// How it should sound. Applies to cleanup and squawk both.
+/// How it should sound, as far as cleanup's punctuation and casing go.
 ///
 /// Three rather than a slider, because the difference between them is something
 /// you recognise on sight and can't estimate in the abstract — which is also
@@ -444,20 +413,6 @@ enum Tone: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// What squawk is told. Free to talk about wording — squawk writes.
-    var squawkRule: String? {
-        switch self {
-        case .formal:
-            return nil
-        case .excited:
-            return "Tone: warm and enthusiastic. Exclamation marks where they land "
-                + "naturally, at most one per sentence. Never more than one in a row."
-        case .casual:
-            return "Tone: casual. Contractions, light punctuation, dashes rather than "
-                + "semicolons, and none of the corporate softeners."
-        }
-    }
-
     /// The same message, written three ways. Static text, not a model call — the
     /// point is to show the difference instantly and for free.
     var sample: String {
@@ -471,60 +426,6 @@ enum Tone: String, Codable, CaseIterable, Identifiable {
         case .casual:
             return "Hi Mark — hope you're doing well. I wanted to update you here, let "
                 + "me know your thoughts.\n\nBest,\nAlex"
-        }
-    }
-}
-
-// MARK: - Length
-
-/// How much squawk writes when the instruction doesn't say.
-///
-/// Cleanup has no say in this: it is repairing something you already said, and
-/// its length was decided when you said it.
-enum Length: String, Codable, CaseIterable, Identifiable {
-    case direct
-    case natural
-    case thorough
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .direct: return "Direct"
-        case .natural: return "Natural"
-        case .thorough: return "Thorough"
-        }
-    }
-
-    var blurb: String {
-        switch self {
-        case .direct: return "Brief and to the point"
-        case .natural: return "Default"
-        case .thorough: return "Adds key context"
-        }
-    }
-
-    var squawkRule: String? {
-        switch self {
-        case .natural:
-            return nil
-        case .direct:
-            return "Length: as short as the answer allows — a sentence or two. Leave out "
-                + "anything the reader already knows from the thread."
-        case .thorough:
-            return "Length: answer, then the one piece of context that saves a follow-up "
-                + "— the why, or what happens next. One extra sentence, not a paragraph."
-        }
-    }
-
-    /// One line, three ways. Same purpose as `Tone.sample`.
-    var sample: String {
-        switch self {
-        case .direct: return "Tuesday at 3 works."
-        case .natural: return "Tuesday at 3 works for me — I'll send an invite."
-        case .thorough:
-            return "Tuesday at 3 works for me. I'll send an invite and attach the doc "
-                + "we talked about so you have it beforehand."
         }
     }
 }

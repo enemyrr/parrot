@@ -263,7 +263,7 @@ private struct Pill: View {
 ///
 /// The delay is the whole design: the thing being measured is another app's
 /// window, and bringing the settings window forward to press a button changes
-/// it. Same reason and same shape as squawk's context inspector.
+/// it.
 @MainActor
 private final class IntegrationProbe: ObservableObject {
     static let delay: TimeInterval = 4

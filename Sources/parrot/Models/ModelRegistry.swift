@@ -7,15 +7,17 @@ import Foundation
 /// resource bundle to ship alongside the executable.
 enum ModelRegistry {
     // sizeMB is the CoreML on-disk footprint. The HF model cards don't publish
-    // it, so v3 is measured from a real download; v2 shares the architecture
+    // it, so it is measured from a real download; v2 shares the architecture
     // and a tighter vocabulary, so it lands in the same neighbourhood.
     static let shared: [TranscriptionModel] = [
+        // A retrained v3: same 25 languages and speed, fewer errors (Swedish
+        // FLEURS WER 13.8% → 11.6%).
         TranscriptionModel(
-            id: "parakeet-v3",
-            displayName: "Parakeet TDT 0.6B v3 (multilingual)",
+            id: "parakeet-ultra",
+            displayName: "Parakeet Ultra (multilingual)",
             engine: .parakeet,
-            engineModelID: "parakeet-tdt-0.6b-v3",
-            sizeMB: 461,
+            engineModelID: "parakeet-ultra",
+            sizeMB: 630,
             languages: ["multi"],
             recommended: true
         ),
@@ -48,9 +50,10 @@ enum ModelRegistry {
     /// Model ids that used to exist. Kept so a LaunchAgent plist or shell alias
     /// written before the Parakeet switch doesn't hard-fail on startup.
     private static let retired: [String: String] = [
-        "whisper-base.en": "parakeet-v3",
-        "whisper-small.en": "parakeet-v3",
-        "whisper-large-v3-turbo": "parakeet-v3",
+        "whisper-base.en": "parakeet-ultra",
+        "whisper-small.en": "parakeet-ultra",
+        "whisper-large-v3-turbo": "parakeet-ultra",
+        "parakeet-v3": "parakeet-ultra",
     ]
 
     static func find(_ id: String) -> TranscriptionModel? {

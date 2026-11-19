@@ -191,10 +191,7 @@ private struct LegacyConfig: Decodable {
                 windowMs: latch?.windowMs ?? d.latch.windowMs,
                 maxSeconds: latch?.maxSeconds ?? d.latch.maxSeconds
             ),
-            // Squawk postdates the TOML config entirely — there is nothing to
-            // import, and it stays off until someone turns it on. Style came
-            // with it, so it starts at its defaults too.
-            squawk: d.squawk,
+            // Style postdates the TOML config — nothing to import.
             style: d.style,
             cleanup: CleanupSettings(
                 enabled: cleanup?.enabled ?? d.cleanup.enabled,
@@ -216,7 +213,7 @@ private struct LegacyConfig: Decodable {
                     .map { Replacement(from: $0.key, to: $0.value) }
             ),
             // Shortcuts and integrations both postdate the TOML config, same as
-            // squawk — nothing to import.
+            // style — nothing to import.
             shortcuts: d.shortcuts,
             integrations: d.integrations,
             history: HistorySettings(

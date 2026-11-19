@@ -168,7 +168,7 @@ final class MicTester: ObservableObject {
     }
 }
 
-/// The meter itself: the pill's travelling bars, scaled up to something you can
+/// The meter itself: a row of travelling bars, scaled up to something you can
 /// read across a window.
 struct MicMeter: View {
     @ObservedObject var model: OverlayModel

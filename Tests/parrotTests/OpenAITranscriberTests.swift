@@ -103,7 +103,7 @@ final class RemoteModelTests: XCTestCase {
 
     func testMultiMeansSomethingDifferentPerEngine() {
         XCTAssertEqual(remote.languageSummary, "100+ languages")
-        XCTAssertEqual(ModelRegistry.find("parakeet-v3")?.languageSummary, "25 languages")
+        XCTAssertEqual(ModelRegistry.find("parakeet-ultra")?.languageSummary, "25 languages")
         XCTAssertEqual(ModelRegistry.find("parakeet-v2")?.languageSummary, "en")
     }
 

@@ -102,7 +102,7 @@ final class HotkeyMonitorTests: XCTestCase {
         let (m, events) = monitor()
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)
         XCTAssertEqual(events.recorded.count, 1)
-        XCTAssertEqual(events.recorded[0], .begin(.dictate))
+        XCTAssertEqual(events.recorded[0], .begin)
 
         // A hold longer than tapMs ends immediately on release.
         Thread.sleep(forTimeInterval: 0.35)
@@ -117,7 +117,7 @@ final class HotkeyMonitorTests: XCTestCase {
         m.handle(type: .flagsChanged, flags: [], keycode: 0)   // quick release
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)   // press 2
 
-        XCTAssertEqual(events.recorded[0], .begin(.dictate))
+        XCTAssertEqual(events.recorded[0], .begin)
         XCTAssertEqual(events.recorded[1], .latched)
 
         // A third press stops and transcribes.
@@ -130,7 +130,7 @@ final class HotkeyMonitorTests: XCTestCase {
         let (m, events) = monitor(windowMs: 60)
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded[0], .begin(.dictate))
+        XCTAssertEqual(events.recorded[0], .begin)
         XCTAssertEqual(events.recorded.count, 1, "should wait out the double-tap window")
 
         let ended = expectation(description: "end after window")
@@ -167,11 +167,11 @@ final class HotkeyMonitorTests: XCTestCase {
     func testKeyShortcutProducesBeginThenEnd() {
         let (m, events) = monitor(hotkey: combo)
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin])
 
         Thread.sleep(forTimeInterval: 0.35)
         m.handle(type: .keyUp, flags: comboFlags, keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .end])
+        XCTAssertEqual(events.recorded, [.begin, .end])
     }
 
     func testKeyShortcutIgnoresTheKeyWithoutItsModifiers() {
@@ -183,7 +183,7 @@ final class HotkeyMonitorTests: XCTestCase {
 
         // Extra modifiers on top are fine — ⌃⌥⇧Space still contains ⌃⌥Space.
         m.handle(type: .keyDown, flags: [.maskControl, .maskAlternate, .maskShift], keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin])
     }
 
     /// Auto-repeat fires keyDown a dozen times a second for as long as the key
@@ -193,7 +193,7 @@ final class HotkeyMonitorTests: XCTestCase {
         XCTAssertTrue(m.wants(type: .keyDown, flags: comboFlags, keycode: space))
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
         XCTAssertFalse(m.wants(type: .keyDown, flags: comboFlags, keycode: space))
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin])
     }
 
     /// Letting go of ⌃ before Space is a normal way to release ⌃Space, and it
@@ -203,7 +203,7 @@ final class HotkeyMonitorTests: XCTestCase {
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
         Thread.sleep(forTimeInterval: 0.35)
         m.handle(type: .keyUp, flags: [], keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .end])
+        XCTAssertEqual(events.recorded, [.begin, .end])
     }
 
     func testKeyShortcutStillLatchesOnADoubleTap() {
@@ -211,7 +211,7 @@ final class HotkeyMonitorTests: XCTestCase {
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
         m.handle(type: .keyUp, flags: comboFlags, keycode: space)
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .latched])
+        XCTAssertEqual(events.recorded, [.begin, .latched])
     }
 
     /// Escape normally cancels. When it *is* the hotkey, pressing it has to
@@ -220,86 +220,25 @@ final class HotkeyMonitorTests: XCTestCase {
         let escapeHotkey = Hotkey(keyCode: 53, modifiers: [.control], keyLabel: "Esc")
         let (m, events) = monitor(hotkey: escapeHotkey)
         m.handle(type: .keyDown, flags: .maskControl, keycode: escape)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin])
     }
-
-    // MARK: - Two modes on one tap
 
     private let control = CGEventFlags.maskControl
-
-    /// Fn dictates, ⌃ squawks, one tap serves both.
-    private func twoModeMonitor(armMs: Int = 0) -> (HotkeyMonitor, Events) {
-        let m = HotkeyMonitor(
-            hotkeys: [(.dictate, .fn), (.squawk, .control)],
-            config: .default,
-            armMs: armMs
-        )
-        let events = Events()
-        m.onEvent = { events.append($0) }
-        return (m, events)
-    }
-
-    func testEachHotkeyStartsItsOwnMode() {
-        let (m, events) = twoModeMonitor()
-        m.handle(type: .flagsChanged, flags: control, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.squawk)])
-
-        Thread.sleep(forTimeInterval: 0.35)
-        m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.squawk), .end])
-
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        XCTAssertEqual(events.recorded.last, .begin(.dictate))
-    }
-
-    /// One event can move two bindings at once. Pressing ⌃ while Fn is held
-    /// must not be read as Fn coming up — that would end the recording on the
-    /// press of an unrelated key.
-    func testSecondModifierDuringASessionIsIgnored() {
-        let (m, events) = twoModeMonitor()
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        m.handle(type: .flagsChanged, flags: [fn, control], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)], "⌃ must not touch an Fn session")
-
-        // ...and releasing it doesn't end the Fn session either.
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
-
-        Thread.sleep(forTimeInterval: 0.35)
-        m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .end])
-    }
-
-    /// The mode that started a recording is the only one that can latch it.
-    func testTheOtherModeCannotLatchASession() {
-        let (m, events) = twoModeMonitor()
-        m.handle(type: .flagsChanged, flags: fn, keycode: 0)      // press
-        m.handle(type: .flagsChanged, flags: [], keycode: 0)      // quick release
-        m.handle(type: .flagsChanged, flags: control, keycode: 0) // wrong key
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
-    }
-
-    func testEventMaskUnionsEveryBinding() {
-        // A bare modifier alone never needs keyUp; adding a key shortcut does.
-        let bare = HotkeyMonitor.eventMask(for: [Hotkey.fn, Hotkey.control])
-        XCTAssertEqual(bare & keyUpMask, 0)
-        XCTAssertNotEqual(HotkeyMonitor.eventMask(for: [Hotkey.fn, combo]) & keyUpMask, 0)
-    }
 
     // MARK: - Chord abort
 
     /// ⌃ is half of every shortcut on the Mac. A keystroke on top of the held
     /// modifier is the user reaching for ⌃C, not talking.
     func testKeystrokeOverAHeldBareModifierCancels() {
-        let (m, events) = twoModeMonitor()
+        let (m, events) = monitor(hotkey: .control)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         XCTAssertTrue(m.wants(type: .keyDown, flags: control, keycode: letterA))
         m.handle(type: .keyDown, flags: control, keycode: letterA)
-        XCTAssertEqual(events.recorded, [.begin(.squawk), .cancelled])
+        XCTAssertEqual(events.recorded, [.begin, .cancelled])
 
         // The release of a cancelled session is a no-op, not a second end.
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.squawk), .cancelled])
+        XCTAssertEqual(events.recorded, [.begin, .cancelled])
     }
 
     /// Hands-free is exactly the state where the user is meant to keep using
@@ -309,17 +248,17 @@ final class HotkeyMonitorTests: XCTestCase {
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .latched])
+        XCTAssertEqual(events.recorded, [.begin, .latched])
 
         XCTAssertFalse(m.wants(type: .keyDown, flags: [], keycode: letterA))
         m.handle(type: .keyDown, flags: [], keycode: letterA)
-        XCTAssertEqual(events.recorded, [.begin(.dictate), .latched])
+        XCTAssertEqual(events.recorded, [.begin, .latched])
     }
 
     /// The filter is the hot path: when nothing is being recorded, an ordinary
     /// keystroke must still cost one comparison and no dispatch.
     func testKeystrokesAreNotForwardedWhenIdle() {
-        let (m, _) = twoModeMonitor()
+        let (m, _) = monitor(hotkey: .control)
         XCTAssertFalse(m.wants(type: .keyDown, flags: [], keycode: letterA))
     }
 
@@ -329,7 +268,7 @@ final class HotkeyMonitorTests: XCTestCase {
     /// pill, AX walk — and cancel it milliseconds later, for every shortcut
     /// typed anywhere on the system.
     func testChordInsideArmingDelayIsCompletelySilent() {
-        let (m, events) = twoModeMonitor(armMs: 150)
+        let (m, events) = monitor(hotkey: .control, armMs: 150)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .keyDown, flags: control, keycode: letterA)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
@@ -343,43 +282,37 @@ final class HotkeyMonitorTests: XCTestCase {
     }
 
     func testHoldPastArmingDelayBegins() {
-        let (m, events) = twoModeMonitor(armMs: 30)
+        let (m, events) = monitor(hotkey: .control, armMs: 30)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty, "begin waits out the arming delay")
 
         let armed = expectation(description: "arming timer fired")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { armed.fulfill() }
         wait(for: [armed], timeout: 1)
-        XCTAssertEqual(events.recorded, [.begin(.squawk)])
+        XCTAssertEqual(events.recorded, [.begin])
 
         // Held past tapMs measured from the physical press, so this is a hold.
         Thread.sleep(forTimeInterval: 0.3)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.squawk), .end])
+        XCTAssertEqual(events.recorded, [.begin, .end])
     }
 
     /// A tap shorter than the arming delay never opened the mic — the second
     /// tap has to begin the recording it latches.
     func testTapBeforeArmingLatchesOnSecondTap() {
-        let (m, events) = twoModeMonitor(armMs: 150)
+        let (m, events) = monitor(hotkey: .control, armMs: 150)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty)
 
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.squawk), .latched])
+        XCTAssertEqual(events.recorded, [.begin, .latched])
     }
 
     /// An accidental bare tap used to transcribe a fraction of a second of
-    /// air — the "Yeah." squawks. Nothing began, so nothing ends.
+    /// air. Nothing began, so nothing ends.
     func testTapBeforeArmingExpiresSilently() {
-        let m = HotkeyMonitor(
-            hotkeys: [(.dictate, .fn), (.squawk, .control)],
-            config: LatchSettings(enabled: true, tapMs: 300, windowMs: 60, maxSeconds: 300),
-            armMs: 150
-        )
-        let events = Events()
-        m.onEvent = { events.append($0) }
+        let (m, events) = monitor(hotkey: .control, windowMs: 60, armMs: 150)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
 
@@ -390,18 +323,14 @@ final class HotkeyMonitorTests: XCTestCase {
     }
 
     func testTapBeforeArmingWithLatchOffIsSilent() {
-        var config = LatchSettings.default
-        config.enabled = false
-        let m = HotkeyMonitor(hotkeys: [(.squawk, .control)], config: config, armMs: 150)
-        let events = Events()
-        m.onEvent = { events.append($0) }
+        let (m, events) = monitor(hotkey: .control, latch: false, armMs: 150)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .flagsChanged, flags: [], keycode: 0)
         XCTAssertTrue(events.recorded.isEmpty)
     }
 
     func testEscapeDuringArmingIsSilent() {
-        let (m, events) = twoModeMonitor(armMs: 150)
+        let (m, events) = monitor(hotkey: .control, armMs: 150)
         m.handle(type: .flagsChanged, flags: control, keycode: 0)
         m.handle(type: .keyDown, flags: [], keycode: escape)
         XCTAssertTrue(events.recorded.isEmpty, "nothing begun means nothing to cancel")
@@ -410,30 +339,19 @@ final class HotkeyMonitorTests: XCTestCase {
     /// Fn is nobody's shortcut prefix, and it's the dictation key — it must
     /// keep its zero-latency begin even when the arming delay is on.
     func testFnIsNeverArmed() {
-        let (m, events) = twoModeMonitor(armMs: 150)
+        let (m, events) = monitor(armMs: 150)
         m.handle(type: .flagsChanged, flags: fn, keycode: 0)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)], "the pill must not wait on Fn")
+        XCTAssertEqual(events.recorded, [.begin], "the pill must not wait on Fn")
     }
 
     /// A key-based shortcut is deliberate by construction — same rule.
     func testKeyShortcutIsNotArmed() {
         let (m, events) = monitor(hotkey: combo, armMs: 150)
         m.handle(type: .keyDown, flags: comboFlags, keycode: space)
-        XCTAssertEqual(events.recorded, [.begin(.dictate)])
+        XCTAssertEqual(events.recorded, [.begin])
     }
 
     // MARK: - Validity
-
-    func testSquawkHotkeyMustDifferFromDictation() {
-        var squawk = SquawkSettings.default
-        squawk.hotkey = .fn
-        XCTAssertFalse(squawk.isUsable(alongside: .fn))
-        XCTAssertTrue(squawk.isUsable(alongside: .option))
-
-        // Two bare modifiers at once is still not a hotkey either way.
-        squawk.hotkey = Hotkey(modifiers: [.control, .option])
-        XCTAssertFalse(squawk.isUsable(alongside: .fn))
-    }
 
     func testUsabilityRules() {
         XCTAssertTrue(Hotkey.fn.isUsable)

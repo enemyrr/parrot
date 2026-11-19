@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Both keys, and how they behave when you hold or tap them.
+/// The dictation key, and how it behaves when you hold or tap it.
 ///
 /// Was a sidebar pane of its own. It is the thing people come here to change
 /// once and then never look at again, which is exactly the shape of a dialog
@@ -12,11 +12,10 @@ struct ShortcutsDialog: View {
     var body: some View {
         SettingsDialog(
             title: "Shortcuts",
-            subtitle: "One key types what you say. The other answers for you.",
+            subtitle: "Hold to talk, or double-tap for hands-free.",
             dismiss: dismiss
         ) {
             dictationCard
-            squawkCard
             handsFreeCard
             AdvancedDisclosure { timingCard }
         }
@@ -32,8 +31,7 @@ struct ShortcutsDialog: View {
                         ForEach(Hotkey.presets, id: \.self) { key in
                             HotkeyOption(
                                 hotkey: key,
-                                selected: store.settings.hotkey == key,
-                                disabled: squawkEnabled && key == store.settings.squawk.hotkey
+                                selected: store.settings.hotkey == key
                             ) {
                                 store.settings.hotkey = key
                             }
@@ -63,73 +61,6 @@ struct ShortcutsDialog: View {
             + "else uses."
     }
 
-    // MARK: - Squawk
-
-    private var squawkEnabled: Bool { store.settings.squawk.enabled }
-
-    private var squawkCard: some View {
-        SettingsCard(header: "Squawk", footer: squawkFooter) {
-            SettingsRow(
-                label: "Talk to it instead of through it",
-                description: "What you say is an instruction, not the text. It reads the app "
-                    + "you're in and writes the answer at the cursor."
-            ) {
-                Toggle("", isOn: $store.settings.squawk.enabled)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-            }
-
-            if squawkEnabled {
-                SettingsCustomRow(verticalPadding: 14) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 8) {
-                            ForEach(Hotkey.presets, id: \.self) { key in
-                                HotkeyOption(
-                                    hotkey: key,
-                                    selected: store.settings.squawk.hotkey == key,
-                                    disabled: key == store.settings.hotkey
-                                ) {
-                                    store.settings.squawk.hotkey = key
-                                }
-                            }
-                        }
-                        Text("Hold \(store.settings.squawk.hotkey.displayName) and say what you "
-                            + "want — “answer this, ten o'clock works” or “rewrite this, friendlier”.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                SettingsRow(
-                    label: "Custom shortcut",
-                    description: "Anything else — ⌃⌥Space, F13.",
-                    wideControl: true
-                ) {
-                    ShortcutRecorder(hotkey: $store.settings.squawk.hotkey)
-                }
-            }
-        }
-    }
-
-    /// The one state that silently does nothing: two hotkeys that are the same
-    /// key. The daemon drops the squawk binding rather than guess, and this is
-    /// the only place that can say so.
-    private var squawkFooter: String? {
-        let squawk = store.settings.squawk
-        guard squawk.enabled else {
-            return "Off means the second key isn't registered and nothing reads the screen."
-        }
-        guard squawk.isUsable(alongside: store.settings.hotkey) else {
-            return "⚠ \(squawk.hotkey.displayLabel) is already the dictation key, so squawk "
-                + "is switched off until you pick another."
-        }
-        if squawk.hotkey.isBareModifier {
-            return "A key you press with something else — ⌃C, ⌘⌃F — cancels the recording "
-                + "instead of starting one, so ordinary shortcuts still work."
-        }
-        return nil
-    }
-
     // MARK: - Hands-free
 
     private var latchEnabled: Bool { store.settings.latch.enabled }
@@ -138,8 +69,8 @@ struct ShortcutsDialog: View {
         SettingsCard(
             header: "Hands-free",
             footer: latchEnabled
-                ? "Applies to both keys."
-                : "With this off, a quick tap of either key is treated as a very short recording."
+                ? nil
+                : "With this off, a quick tap of the key is treated as a very short recording."
         ) {
             SettingsRow(
                 label: "Double-tap to latch",

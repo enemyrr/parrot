@@ -3,7 +3,6 @@ import SwiftUI
 /// The sections in the sidebar, in order.
 enum SettingsPane: String, CaseIterable, Identifiable {
     case home
-    case squawk
     case transcribe
     case models
     case cleanup
@@ -21,7 +20,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .home: return "Home"
-        case .squawk: return "Squawk"
         case .transcribe: return "Transcribe"
         case .models: return "Models"
         case .cleanup: return "Cleanup"
@@ -39,7 +37,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .home: return "house"
-        case .squawk: return "sparkles"
         case .transcribe: return "waveform.badge.plus"
         case .models: return "waveform"
         case .cleanup: return "wand.and.stars"
@@ -50,7 +47,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .history: return "clock.arrow.circlepath"
         case .usage: return "chart.bar"
         case .permissions: return "lock.shield"
-        case .about: return "bird"
+        case .about: return "waveform"
         }
     }
 
@@ -178,8 +175,6 @@ struct SettingsRootView: View {
                 context: context,
                 openModels: $openModels
             )
-        case .squawk:
-            SquawkPane(store: store)
         case .transcribe:
             TranscribePane(store: store)
         case .cleanup:
@@ -225,7 +220,7 @@ private struct EngineStatusBar: View {
                 if let glyph = ParrotGlyph.image(size: 15) {
                     Image(nsImage: glyph)
                 } else {
-                    Image(systemName: "bird")
+                    Image(systemName: "waveform")
                 }
             }
             .foregroundStyle(.secondary)

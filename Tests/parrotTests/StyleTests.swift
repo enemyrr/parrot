@@ -2,15 +2,12 @@ import XCTest
 
 @testable import parrot
 
-/// Style is one setting read by two features with different contracts. Squawk
-/// writes, so it may be told anything; cleanup repairs a transcript, so it may
-/// only ever be told about punctuation. These pin that split, and pin the
-/// ordering that makes a specific setting beat a general one.
+/// Cleanup repairs a transcript, so style may only ever tell it about
+/// punctuation. These pin that.
 final class StyleToneTests: XCTestCase {
     private func category(
         name: String = "Mail",
         tone: Tone = .formal,
-        length: Length = .natural,
         instructions: String = "",
         isFallback: Bool = false
     ) -> StyleCategory {
@@ -19,7 +16,6 @@ final class StyleToneTests: XCTestCase {
             symbol: "envelope",
             bundleIDs: ["com.apple.mail"],
             tone: tone,
-            length: length,
             instructions: instructions,
             isFallback: isFallback
         )
@@ -114,56 +110,6 @@ final class StyleToneTests: XCTestCase {
         XCTAssertFalse(prompt.contains("This is Other"))
         XCTAssertTrue(prompt.contains("Keep it lowercase."))
     }
-
-    // MARK: - Squawk
-
-    func testDefaultToneAndLengthAddNothingToSquawk() {
-        let system = SquawkPrompt.system(
-            settings: .default, style: .default, category: StyleSettings.default.fallback
-        )
-        XCTAssertFalse(system.contains("Tone:"))
-        XCTAssertFalse(system.contains("Length:"))
-    }
-
-    func testToneAndLengthReachTheSquawkPrompt() {
-        let system = SquawkPrompt.system(
-            settings: .default,
-            style: .default,
-            category: category(tone: .casual, length: .direct)
-        )
-        XCTAssertTrue(system.contains("Tone: casual"))
-        XCTAssertTrue(system.contains("Length: as short as"))
-    }
-
-    /// Ordered least specific to most, so recency lets the more specific setting
-    /// win: a note that says "lowercase, no punctuation" should beat the
-    /// category's own tone, because whoever wrote the note was being more
-    /// specific than whoever picked the tone.
-    func testTheNotesComeAfterTheTone() {
-        let system = SquawkPrompt.system(
-            settings: .default,
-            style: .default,
-            category: category(name: "Slack", tone: .excited, instructions: "Lowercase.")
-        )
-        XCTAssertLessThan(
-            system.range(of: "Tone: warm")!.lowerBound,
-            system.range(of: "Lowercase.")!.lowerBound
-        )
-    }
-
-    /// About you is who is speaking; the tone is how. The first is the more
-    /// general claim, so it goes first and the tone can sharpen it.
-    func testAboutComesBeforeTheTone() {
-        var style = StyleSettings.default
-        style.about = "I'm Andreas."
-        let system = SquawkPrompt.system(
-            settings: .default, style: style, category: category(tone: .casual)
-        )
-        XCTAssertLessThan(
-            system.range(of: "I'm Andreas.")!.lowerBound,
-            system.range(of: "Tone: casual")!.lowerBound
-        )
-    }
 }
 
 final class StyleCategoryTests: XCTestCase {
@@ -196,7 +142,7 @@ final class StyleCategoryTests: XCTestCase {
         XCTAssertEqual(style.category(for: "com.apple.mail").name, "First")
     }
 
-    /// The point of the catch-all: every call site gets a tone and a length,
+    /// The point of the catch-all: every call site gets a tone,
     /// including for an app nothing claims and for no app at all.
     func testUnclaimedAppsFallBack() {
         let style = StyleSettings.default
@@ -261,11 +207,10 @@ final class StyleCategoryTests: XCTestCase {
     // MARK: - Migration
 
     /// The upgrade has to change nothing about how anything is written: every
-    /// migrated category carries the tone and length that used to be global.
+    /// migrated category carries the tone that used to be global.
     func testMigrationCarriesTheOldGlobalToneToEveryCategory() {
         let categories = StyleSettings.migrating(
             tone: .casual,
-            length: .thorough,
             profiles: [
                 LegacyProfile(
                     name: "Mail", bundleIDs: ["com.apple.mail"], instructions: "Sign off.",
@@ -274,7 +219,7 @@ final class StyleCategoryTests: XCTestCase {
             ]
         )
         XCTAssertEqual(categories.map(\.name), ["Mail", "Other"])
-        XCTAssertTrue(categories.allSatisfy { $0.tone == .casual && $0.length == .thorough })
+        XCTAssertTrue(categories.allSatisfy { $0.tone == .casual })
         XCTAssertEqual(categories[0].trimmedInstructions, "Sign off.")
     }
 
@@ -284,7 +229,6 @@ final class StyleCategoryTests: XCTestCase {
     func testMigrationEmptiesADisabledProfileWithoutLosingItsApps() {
         let categories = StyleSettings.migrating(
             tone: .formal,
-            length: .natural,
             profiles: [
                 LegacyProfile(
                     name: "Mail", bundleIDs: ["com.apple.mail"], instructions: "Sign off.",
@@ -331,7 +275,7 @@ final class StyleCategoryTests: XCTestCase {
                 enabled: true
             ),
         ]
-        let categories = StyleSettings.migrating(tone: .formal, length: .natural, profiles: shipped)
+        let categories = StyleSettings.migrating(tone: .formal, profiles: shipped)
         XCTAssertEqual(categories.map(\.name), StyleCategory.starters.map(\.name))
         XCTAssertTrue(categories.allSatisfy { $0.tone == .formal })
     }
@@ -346,13 +290,14 @@ final class StyleCategoryTests: XCTestCase {
                 enabled: true
             )
         ]
-        let categories = StyleSettings.migrating(tone: .casual, length: .natural, profiles: edited)
+        let categories = StyleSettings.migrating(tone: .casual, profiles: edited)
         XCTAssertEqual(categories.map(\.name), ["Mail", "Other"])
         XCTAssertEqual(categories[0].trimmedInstructions, "My own words.")
     }
 
     /// A stored blob from before categories existed decodes through the same
-    /// path, so the tone someone picked survives the upgrade.
+    /// path, so the tone someone picked survives the upgrade. The retired
+    /// `length` and `about` keys are ignored.
     func testDecodingTheOldStyleShape() throws {
         let json = """
             {"tone":"casual","length":"direct","about":"I'm Andreas.","matchApp":false,
@@ -360,10 +305,8 @@ final class StyleCategoryTests: XCTestCase {
              "instructions":"Lowercase.","enabled":true}]}
             """
         let style = try JSONDecoder().decode(StyleSettings.self, from: Data(json.utf8))
-        XCTAssertEqual(style.about, "I'm Andreas.")
         XCTAssertEqual(style.categories.map(\.name), ["Slack", "Other"])
         XCTAssertEqual(style.category(for: "com.tinyspeck.slackmacgap").tone, .casual)
-        XCTAssertEqual(style.fallback.length, .direct)
     }
 
     /// The default tone used to be stored as "professional", beside a separate

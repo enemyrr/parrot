@@ -4,31 +4,28 @@ import Foundation
 
 /// Live overlay preview driven by the real microphone.
 ///
-/// The visualisers are hard to judge against synthetic audio — you need to see
-/// how they respond to your own cadence, plosives and pauses. This opens the
-/// pill, feeds it real levels, and lets you flip between modes in place so the
-/// comparison is against the same voice rather than the same recording.
+/// The visualiser is hard to judge against synthetic audio — you need to see
+/// how it responds to your own cadence, plosives and pauses. This opens the
+/// pill, feeds it real levels, and lets you flip between states in place.
 struct OverlayPreview: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "overlay-preview",
         abstract: "Preview the recording overlay against your live microphone.",
         discussion: """
-            Press 1/2 to switch mode (dictate / squawk), +/- to trim \
-            sensitivity, l to toggle the hands-free lock, t and m to preview \
-            the two waits (transcribing, then the model thinking), q to quit.
+            Press +/- to trim sensitivity, l for the hands-free lock, r to go \
+            back to recording, t to preview transcribing, s for the mic \
+            starting, m for loading the model, n / e / f for the notices, \
+            a to cycle the appearance, q to quit.
             """
     )
-
-    @Option(name: .long, help: "Mode to start on: dictate or squawk.")
-    var mode: String = "dictate"
 
     @Option(name: .long, help: "Meter sensitivity to start on (0.25–3.0).")
     var sensitivity: Double?
 
+    @Flag(name: .long, help: "Feed a synthetic speech-like signal instead of the microphone.")
+    var demo = false
+
     func run() throws {
-        guard let initial = DictationMode(rawValue: mode) else {
-            throw ValidationError("Unknown mode '\(mode)'. Use dictate or squawk.")
-        }
         // Start from the user's own settings unless overridden, so what you see
         // here is what the daemon will actually do.
         let stored = SettingsStore.current()
@@ -40,40 +37,46 @@ struct OverlayPreview: ParsableCommand {
         let capture = AudioCapture()
         capture.preferredDeviceUID = stored.audio.inputDeviceUID
         let overlay = MainActor.assumeIsolated {
-            RecordingOverlay(sensitivity: startSensitivity)
+            RecordingOverlay(sensitivity: startSensitivity, onAction: { action in
+                print("→ \(action) clicked")
+            })
         }
+        MainActor.assumeIsolated { overlay.setHotkey(stored.hotkey) }
         capture.onLevel = { level in overlay.pushLevel(level) }
+        capture.onSlices = { slices in overlay.pushSlices(slices) }
 
-        do {
-            try capture.start()
-        } catch {
-            FileHandle.standardError.write(Data("Could not start audio capture: \(error)\n".utf8))
-            throw ExitCode(1)
+        if demo {
+            MainActor.assumeIsolated { Self.startDemo(overlay) }
+        } else {
+            do {
+                try capture.start()
+            } catch {
+                FileHandle.standardError.write(Data("Could not start audio capture: \(error)\n".utf8))
+                throw ExitCode(1)
+            }
         }
 
-        // Mode and state are both live knobs here, and `show` takes them
-        // together — so the one the keypress doesn't change has to be carried.
-        var mode = initial
-        var state = RecordingOverlay.State.recording
+        MainActor.assumeIsolated { overlay.show(.recording) }
+        print(Self.banner(startSensitivity, demo: demo))
 
-        MainActor.assumeIsolated { overlay.show(state, mode: mode) }
-        print(Self.banner(initial, startSensitivity))
+        var appearance = 0
 
         readKeys { key in
             MainActor.assumeIsolated {
                 switch key {
-                case "1": mode = .dictate; overlay.show(state, mode: mode); print("→ dictate")
-                case "2": mode = .squawk; overlay.show(state, mode: mode); print("→ squawk")
-                case "l": state = .latched; overlay.show(state, mode: mode); print("→ latched")
-                case "r": state = .recording; overlay.show(state, mode: mode); print("→ recording")
-                case "t": state = .transcribing; overlay.show(state, mode: mode); print("→ transcribing")
-                case "m":
-                    // Squawk-only in the daemon, so force the mode too —
-                    // there's nothing to see here on a dictate pill.
-                    mode = .squawk
-                    state = .thinking
-                    overlay.show(state, mode: mode)
-                    print("→ thinking")
+                case "l": overlay.show(.latched); print("→ latched")
+                case "r": overlay.setStatus(nil); overlay.show(.recording); print("→ recording")
+                case "t": overlay.show(.transcribing); print("→ transcribing")
+                case "s": overlay.show(.starting); print("→ starting")
+                case "m": overlay.setStatus("Loading model…"); overlay.show(.recording); print("→ loading model")
+                case "n": overlay.show(.notice("Model not ready — downloading 42%", isError: false)); print("→ notice")
+                case "e": overlay.show(.notice("Microphone unavailable", isError: true)); print("→ mic error")
+                case "f": overlay.show(.notice("Couldn't transcribe", isError: true)); print("→ transcribe error")
+                case "a":
+                    appearance = (appearance + 1) % Self.appearances.count
+                    let (name, label) = Self.appearances[appearance]
+                    overlay.setAppearance(name)
+                    print("→ appearance \(label)")
                 case "d":
                     Self.toggleReadout(overlay)
                 case "+", "=", "-", "_":
@@ -93,6 +96,46 @@ struct OverlayPreview: ParsableCommand {
     }
 
     private static var readoutTimer: Timer?
+    private static let appearances: [(NSAppearance.Name?, String)] = [
+        (nil, "system"), (.aqua, "light"), (.darkAqua, "dark"),
+    ]
+    private static var demoTimer: Timer?
+    /// Seconds of demo audio played, and how far of it has been sliced.
+    private static var demoElapsed = 0.0
+    private static var demoSliced = 0.0
+
+    /// Delivers a synthetic voice the way `AudioCapture` would: a level and a
+    /// run of slices every ~85ms tap.
+    @MainActor
+    private static func startDemo(_ overlay: RecordingOverlay) {
+        let tap = 0.085
+        let timer = Timer(timeInterval: tap, repeats: true) { _ in
+            demoElapsed += tap
+            var slices: [Float] = []
+            while demoSliced + AudioCapture.sliceSeconds <= demoElapsed {
+                slices.append(Float(pow(10, demoDb(at: demoSliced) / 20)))
+                demoSliced += AudioCapture.sliceSeconds
+            }
+            let power = slices.reduce(0) { $0 + $1 * $1 } / Float(max(1, slices.count))
+            overlay.pushLevel(sqrt(power))
+            overlay.pushSlices(slices)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        demoTimer = timer
+    }
+
+    /// Speech-shaped level in dBFS: 3s phrases of 0.6s words, three syllables
+    /// each, peaking near -16dB over a -52dB room, with a 1s pause between.
+    private static func demoDb(at t: Double) -> Double {
+        let room = -52 + Double.random(in: -2...2)
+        let word = t.truncatingRemainder(dividingBy: 0.6)
+        guard t.truncatingRemainder(dividingBy: 4) < 3, word < 0.48 else { return room }
+        // Stable pseudo-random loudness per word and per syllable.
+        let wordStress = 0.55 + 0.45 * abs(sin((t / 0.6).rounded(.down) * 12.9898))
+        let syllableStress = 0.7 + 0.3 * abs(sin((t / 0.16).rounded(.down) * 78.233))
+        let syllable = pow(abs(sin(.pi * word / 0.16)), 1.2)
+        return max(room, -50 + 34 * wordStress * syllableStress * syllable + Double.random(in: -2...2))
+    }
 
     /// Prints what the meter is actually seeing — input level, the room floor
     /// it has learned, and the resulting bar height. Beats guessing at whether
@@ -122,12 +165,15 @@ struct OverlayPreview: ParsableCommand {
         readoutTimer = timer
     }
 
-    private static func banner(_ mode: DictationMode, _ sensitivity: Double) -> String {
+    private static func banner(_ sensitivity: Double, demo: Bool) -> String {
         """
-        Listening — talk at it. Mode '\(mode.rawValue)', \
-        sensitivity \(String(format: "%.2f", sensitivity)).
-          1 dictate   2 squawk
-          r recording   l latched   t transcribing   m thinking (squawk)
+        \(demo ? "Playing a synthetic voice." : "Listening — talk at it.") \
+        Sensitivity \(String(format: "%.2f", sensitivity)).
+          r recording   l latched   t transcribing
+          s mic starting   m loading model
+          n model notice   e mic error   f transcribe error
+          click Stop / Cancel / Close to see them fire
+          a appearance (system / light / dark)
           + / -  sensitivity (higher picks up quieter speech)
           d live level readout
           q quit

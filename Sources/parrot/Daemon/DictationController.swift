@@ -34,9 +34,6 @@ final class DictationController {
     private var wordlist: Wordlist
     private var shortcuts: ShortcutExpander
     private var cleaner: TextCleaner?
-    /// Built per squawk rather than held: the provider, model and key can all
-    /// change between one recording and the next.
-    private var squawkContext: Task<ScreenContext?, Never>?
     /// The names in the window the dictation in flight is headed for, read while
     /// the user is still talking. Nil whenever integrations are off, no
     /// integration claims the app, or this one has given up on it.
@@ -54,10 +51,17 @@ final class DictationController {
 
     private var isLatched = false
     private var isRecording = false
-    /// Which key started the recording in flight. Read again at the end of it,
-    /// so a settings change mid-utterance can't reroute audio that was captured
-    /// under the other mode.
-    private var mode: DictationMode = .dictate
+    /// Whether the recording in flight has had real audio yet. Until it has,
+    /// the pill says the mic is starting rather than drawing a waveform.
+    private var micLive = false
+    /// Gives up on a microphone that opened but never delivered.
+    private var micWatchdog: Task<Void, Never>?
+    private static let micTimeout: UInt64 = 1_500_000_000
+    /// Whether `transcriber` has finished warming up, and why not if it
+    /// failed — in the pill's words, since the key going down is when it's
+    /// read.
+    private var engineLoading = false
+    private var engineFailure: String?
     /// Lives on the context so the Appearance pane reads the real state rather
     /// than its own guess at it.
     private var isPreviewing: Bool {
@@ -115,6 +119,10 @@ final class DictationController {
         // upgrade has to be told apart from a first run, and a stored blob is
         // the only evidence of one.
         SettingsStore.seedOnboardingForExistingInstall()
+        // Save a retired model id as its replacement, so status and settings
+        // name the model that actually runs.
+        let resolved = store.settings.resolvedModel.id
+        if store.settings.model != resolved { store.settings.model = resolved }
 
         store.onChange = { [weak self] old, new in
             self?.apply(old: old, new: new)
@@ -154,6 +162,12 @@ final class DictationController {
             // Hops to the main actor inside pushLevel; the audio thread must
             // not block here.
             Task { @MainActor in self?.overlay?.pushLevel(level) }
+        }
+        capture.onSlices = { [weak self] slices in
+            Task { @MainActor in self?.overlay?.pushSlices(slices) }
+        }
+        capture.onLive = { [weak self] latency in
+            Task { @MainActor in self?.micWentLive(after: latency) }
         }
 
         rebuildOverlay()
@@ -203,7 +217,7 @@ final class DictationController {
                 systemMute.restore()
             }
         }
-        if new.hotkey != old.hotkey || new.latch != old.latch || new.squawk != old.squawk {
+        if new.hotkey != old.hotkey || new.latch != old.latch {
             restartMonitor()
         }
         if new.cleanup != old.cleanup {
@@ -257,12 +271,16 @@ final class DictationController {
 
         let transcriber = makeEngine(for: model)
         self.transcriber = transcriber
+        engineLoading = true
+        engineFailure = nil
 
         Task { [weak self] in
             do {
                 try await transcriber.warmUp()
                 await MainActor.run { [weak self] in
                     guard let self, self.engineGeneration == generation else { return }
+                    self.engineLoading = false
+                    self.overlay?.setStatus(nil)
                     self.context.engineStatus = .ready(model.id)
                     // A ready model doesn't make an unregistered hotkey work,
                     // and the monitor's failure is the one the user can act on.
@@ -278,6 +296,9 @@ final class DictationController {
                     // naming that is far more use than "failed to load" — the
                     // fix is in the Accounts pane, not the Models pane.
                     let detail = (error as? TranscriberError)?.description
+                    self.engineLoading = false
+                    self.engineFailure = model.isLocal ? "Model failed to load" : "Model unavailable — see Settings"
+                    self.overlay?.setStatus(nil)
                     self.context.engineStatus = .failed(
                         model.isLocal ? "\(model.id) failed to load" : (detail ?? "\(model.id) unavailable")
                     )
@@ -335,7 +356,9 @@ final class DictationController {
         if let overlay {
             overlay.setSensitivity(settings.overlay.sensitivity)
         } else {
-            overlay = RecordingOverlay(sensitivity: settings.overlay.sensitivity)
+            overlay = RecordingOverlay(sensitivity: settings.overlay.sensitivity, onAction: { [weak self] in
+                self?.handleOverlay($0)
+            })
         }
     }
 
@@ -407,22 +430,7 @@ final class DictationController {
             return
         }
 
-        var bindings: [(DictationMode, Hotkey)] = [(.dictate, hotkey)]
-        if settings.squawk.enabled {
-            // A squawk key that collides with the dictation key is dropped
-            // rather than fatal: dictation is the thing you can't lose, and the
-            // settings pane says the same thing where someone can fix it.
-            if settings.squawk.isUsable(alongside: hotkey) {
-                bindings.append((.squawk, settings.squawk.hotkey))
-            } else {
-                FileHandle.standardError.write(Data(
-                    ("squawk hotkey \(settings.squawk.hotkey.displayLabel) can't be used "
-                        + "alongside \(hotkey.displayLabel) — pick another in settings\n").utf8
-                ))
-            }
-        }
-
-        let monitor = HotkeyMonitor(hotkeys: bindings, config: settings.latch, debug: debugHotkey)
+        let monitor = HotkeyMonitor(hotkey: hotkey, config: settings.latch, debug: debugHotkey)
         do {
             try monitor.start { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) }
@@ -432,11 +440,8 @@ final class DictationController {
             accessibilityPoll?.invalidate()
             accessibilityPoll = nil
             let latchHint = settings.latch.enabled ? " · double-tap for hands-free" : ""
-            let listening = bindings
-                .map { "\($0.1.displayName) to \($0.0 == .dictate ? "dictate" : "squawk")" }
-                .joined(separator: " · ")
             FileHandle.standardError.write(Data(
-                "listening on \(listening)\(latchHint)\n".utf8
+                "listening on \(hotkey.displayName) to dictate\(latchHint)\n".utf8
             ))
         } catch HotkeyMonitor.HotkeyError.accessibilityDenied {
             FileHandle.standardError.write(Data(
@@ -475,8 +480,8 @@ final class DictationController {
 
     private func handle(_ event: HotkeyMonitor.Event) {
         switch event {
-        case .begin(let mode):
-            beginRecording(mode)
+        case .begin:
+            beginRecording()
         case .latched:
             // Only meaningful over a recording that actually started. A capture
             // that failed to open leaves the monitor's state machine running,
@@ -484,76 +489,139 @@ final class DictationController {
             guard isRecording else { return }
             isLatched = true
             FileHandle.standardError.write(Data("🔒 hands-free · tap to stop\n".utf8))
-            overlay?.show(.latched, mode: mode)
+            // Still "starting" until the mic delivers; `micWentLive` latches it.
+            if micLive { overlay?.show(.latched) }
             menuBar?.setState(.latched)
         case .cancelled:
-            _ = capture.stop()
-            systemMute.restore()
-            isRecording = false
-            isLatched = false
-            squawkContext?.cancel()
-            squawkContext = nil
-            rosterTask?.cancel()
-            rosterTask = nil
-            rosterPID = nil
+            guard isRecording else { return }
+            discardRecording()
             FileHandle.standardError.write(Data("✗ cancelled\n".utf8))
             overlay?.hide()
-            menuBar?.setState(.idle)
         case .end:
             endRecording()
         }
     }
 
-    private func beginRecording(_ mode: DictationMode) {
+    private func beginRecording() {
         // A preview owns the same microphone and the same pill. Dictation wins.
         endOverlayPreview()
-        // The microphone opens first, and only then does the pill claim to be
-        // listening. Showing it earlier makes it lie: the user starts talking
-        // into a device that isn't up yet and loses the front of the sentence.
+        overlay?.setHotkey(settings.hotkey)
+        // Nothing to transcribe with: say so now rather than take audio that
+        // can only be thrown away. A model still loading is fine — the
+        // recording waits for it.
+        if let problem = engineProblem {
+            FileHandle.standardError.write(Data("not recording — \(problem)\n".utf8))
+            overlay?.showNotice(problem)
+            return
+        }
         do {
             try capture.start()
         } catch {
             FileHandle.standardError.write(Data("capture failed: \(error)\n".utf8))
+            overlay?.showNotice("Microphone unavailable")
             return
         }
-        self.mode = mode
         isRecording = true
         isLatched = false
+        micLive = false
         // After the capture opened, not before: a start that throws would
         // otherwise silence the Mac for a recording that never happened.
         if settings.audio.muteWhileDictating {
             systemMute.mute()
         }
-        overlay?.show(.recording, mode: mode)
+        // An opened engine isn't a live microphone — the first one after
+        // launch can take a while to deliver, or deliver only silence. The
+        // pill says "starting" until real audio arrives, and gives up if none
+        // does.
+        overlay?.setStatus(engineLoading ? "Loading model…" : nil)
+        overlay?.show(.starting)
         menuBar?.setState(.recording)
-        // Read the screen now, while the user is still talking, rather than
-        // after they stop: the walk costs a few hundred milliseconds, and this
-        // is the only place in the whole flow where they are free. It also
-        // snapshots the screen as it was when they reached for the key, which
-        // is the thing they were looking at when they decided what to say.
-        frontBundleID = nil
+        micWatchdog?.cancel()
+        micWatchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.micTimeout)
+            guard !Task.isCancelled else { return }
+            self?.micDidNotStart()
+        }
+        // Cheap — the frontmost app, not a walk of its window. Read now rather
+        // than at the end so it is the app they were in when they reached for
+        // the key, not whatever they switched to while it was transcribing.
         rosterTask?.cancel()
         rosterTask = nil
-        if mode == .squawk {
-            startContextCapture()
-        } else {
-            // Cheap — the frontmost app, not a walk of its window. Read here
-            // rather than at the end so it is the app they were in when they
-            // reached for the key, not whatever they alt-tabbed to while the
-            // model was thinking.
-            let target = AppTarget.frontmost()
-            frontBundleID = target?.bundleID
-            // The one thing on the dictation path that does walk the window,
-            // and only for the names in it. Off unless asked for.
-            if let target { startRosterCapture(target) }
+        let target = AppTarget.frontmost()
+        frontBundleID = target?.bundleID
+        // The one thing on the dictation path that does walk the window, and
+        // only for the names in it. Off unless asked for. Started while the
+        // user is still talking, so the walk is done by the time they stop.
+        if let target { startRosterCapture(target) }
+        FileHandle.standardError.write(Data("● recording\n".utf8))
+    }
+
+    /// Why the hotkey can't produce a transcript right now, in the pill's
+    /// words. Nil while it can, including mid-load.
+    private var engineProblem: String? {
+        guard transcriber != nil else {
+            if case .downloading(let fraction, _) = catalog.state(for: settings.resolvedModel) {
+                return "Model not ready — downloading \(Int(fraction * 100))%"
+            }
+            return "Model not ready"
         }
+        return engineFailure
+    }
+
+    private func micWentLive(after latency: TimeInterval) {
+        let first = capture.delivery.firstAfter ?? latency
         FileHandle.standardError.write(Data(
-            (mode == .squawk ? "🦜 squawking\n" : "● recording\n").utf8
+            String(format: "mic live after %.2fs (first buffer %.2fs)\n", latency, first).utf8
         ))
+        guard isRecording, !micLive else { return }
+        micLive = true
+        micWatchdog?.cancel()
+        overlay?.show(isLatched ? .latched : .recording)
+    }
+
+    private func micDidNotStart() {
+        guard isRecording, !micLive else { return }
+        FileHandle.standardError.write(Data("mic: \(deliveryReport) after 1.5s — giving up\n".utf8))
+        discardRecording()
+        // Settle the monitor too, or a hands-free recording would need an
+        // extra tap to end before the next one could start.
+        monitor?.cancel()
+        overlay?.showNotice("Microphone unavailable")
+    }
+
+    /// What the mic has delivered so far, for the log.
+    private var deliveryReport: String {
+        let delivery = capture.delivery
+        guard let first = delivery.firstAfter else { return "no audio buffers" }
+        return String(format: "%d buffers, all silent (first after %.2fs)", delivery.buffers, first)
+    }
+
+    /// Stops the mic and forgets the recording without transcribing it.
+    private func discardRecording() {
+        micWatchdog?.cancel()
+        micWatchdog = nil
+        _ = capture.stop()
+        systemMute.restore()
+        isRecording = false
+        isLatched = false
+        rosterTask?.cancel()
+        rosterTask = nil
+        rosterPID = nil
+        menuBar?.setState(.idle)
     }
 
     private func endRecording() {
         guard isRecording else { return }
+        // Released before the mic delivered anything: there is no audio to
+        // transcribe, and hiding quietly would look like it worked.
+        guard micLive else {
+            FileHandle.standardError.write(Data("mic: released with \(deliveryReport)\n".utf8))
+            discardRecording()
+            overlay?.showNotice("Microphone didn't start")
+            return
+        }
+        micWatchdog?.cancel()
+        micWatchdog = nil
         let samples = capture.stop()
         // With the mic, not with the text: transcription and cleanup can take
         // seconds, and there is no reason for the Mac to stay silent through
@@ -563,7 +631,7 @@ final class DictationController {
         let wasLatched = isLatched
         isLatched = false
 
-        overlay?.show(.transcribing, mode: mode)
+        overlay?.show(.transcribing)
         menuBar?.setState(.transcribing)
 
         transcribe(samples: samples, wasLatched: wasLatched)
@@ -587,15 +655,8 @@ final class DictationController {
         }
 
         guard !samples.isEmpty, let transcriber else {
-            squawkContext?.cancel()
-            squawkContext = nil
-            overlay?.hide()
+            overlay?.showNotice(samples.isEmpty ? "Nothing recorded" : "Model not ready")
             menuBar?.setState(.idle)
-            return
-        }
-
-        if mode == .squawk {
-            endSquawk(samples: samples, seconds: seconds, latched: wasLatched, transcriber: transcriber)
             return
         }
 
@@ -649,11 +710,18 @@ final class DictationController {
                 modelID: transcriber.modelID
             )
 
-            let text = await pipeline.process(
-                samples: samples,
-                seconds: seconds,
-                latched: wasLatched
-            )
+            let text: String?
+            var failed = false
+            do {
+                text = try await pipeline.process(
+                    samples: samples,
+                    seconds: seconds,
+                    latched: wasLatched
+                )
+            } catch {
+                text = nil
+                failed = true
+            }
             await MainActor.run { [weak self] in
                 if let text, !text.isEmpty {
                     TextInjector.inject(text)
@@ -662,7 +730,11 @@ final class DictationController {
                 // overlay preview — may already have started. Clearing the pill
                 // then would hide a session that is still live.
                 guard let self, !self.isRecording, !self.isPreviewing else { return }
-                self.overlay?.hide()
+                if failed {
+                    self.overlay?.showNotice("Couldn't transcribe")
+                } else {
+                    self.overlay?.hide()
+                }
                 self.menuBar?.setState(.idle)
             }
         }
@@ -685,113 +757,10 @@ final class DictationController {
         guard integrations.shouldRead(integration, pid: target.pid) else { return }
 
         rosterPID = target.pid
-        // Detached for the same reason squawk's walk is: every AX call is IPC
-        // into another app's runloop, and one wedged app must not take the
-        // hotkey and the pill down with it.
+        // Detached: every AX call is IPC into another app's runloop, and one
+        // wedged app must not take the hotkey and the pill down with it.
         rosterTask = Task.detached(priority: .userInitiated) {
             RosterReader.read(target, integration: integration)
-        }
-    }
-
-    // MARK: - Squawk
-
-    /// Kicks the accessibility walk off on a background thread. Every AX call
-    /// is IPC into another app's runloop, so this must never be on main —
-    /// one wedged app would otherwise freeze the pill, the hotkey and the
-    /// menu bar along with it.
-    private func startContextCapture() {
-        squawkContext?.cancel()
-        guard let target = AppTarget.frontmost() else {
-            squawkContext = nil
-            return
-        }
-        let limits = settings.squawk.context.limits
-        let readWindow = settings.squawk.context.readWindow
-        let excluded = settings.squawk.isExcluded(bundleID: target.bundleID)
-
-        squawkContext = Task.detached(priority: .userInitiated) {
-            guard !excluded else {
-                return ScreenContext.skipped(
-                    .excludedApp, app: target.name, bundleID: target.bundleID
-                )
-            }
-            var limits = limits
-            // "Selection and focused field only" is the same walk with no
-            // budget for the window text.
-            if !readWindow { limits.maxCharacters = 0 }
-            return ScreenReader.capture(target, limits: limits)
-        }
-    }
-
-    private func endSquawk(
-        samples: [Float],
-        seconds: Double,
-        latched: Bool,
-        transcriber: Transcriber
-    ) {
-        let squawk = settings.squawk
-        let client: LLMClient
-        switch makeLLMClient(
-            provider: squawk.provider,
-            model: squawk.model,
-            reasoningEffort: squawk.reasoningEffort.rawValue
-        ) {
-        case .success(let made):
-            client = made
-        case .failure(let error):
-            FileHandle.standardError.write(Data("squawk unavailable — \(error)\n".utf8))
-            squawkContext?.cancel()
-            squawkContext = nil
-            overlay?.hide()
-            menuBar?.setState(.idle)
-            return
-        }
-
-        let pipeline = SquawkPipeline(
-            transcriber: transcriber,
-            wordlist: wordlist,
-            shortcuts: shortcuts,
-            client: client,
-            settings: squawk,
-            style: settings.style,
-            store: history,
-            stats: stats,
-            transcription: TranscriptionContext(
-                vocabulary: spokenVocabulary,
-                languages: settings.languages
-            ),
-            languages: LanguageSelection.displayNames(settings.languages),
-            modelID: transcriber.modelID,
-            onThinking: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isRecording, !self.isPreviewing else { return }
-                    self.overlay?.show(.thinking, mode: .squawk)
-                }
-            }
-        )
-
-        let contextTask = squawkContext
-        squawkContext = nil
-
-        Task { [weak self] in
-            let context = await contextTask?.value ?? nil
-            let output = await pipeline.process(
-                samples: samples,
-                seconds: seconds,
-                latched: latched,
-                context: context
-            )
-            await MainActor.run { [weak self] in
-                if let output {
-                    // Typing over a selection replaces it, and so does pasting
-                    // over one — so `.replace` needs nothing extra here beyond
-                    // not having disturbed the selection in the meantime.
-                    TextInjector.put(output.text)
-                }
-                guard let self, !self.isRecording, !self.isPreviewing else { return }
-                self.overlay?.hide()
-                self.menuBar?.setState(.idle)
-            }
         }
     }
 
@@ -802,7 +771,9 @@ final class DictationController {
         // The preview has to work even with the pill switched off — that is one
         // of the things someone in the Appearance pane may be deciding.
         if overlay == nil {
-            overlay = RecordingOverlay(sensitivity: sensitivity)
+            overlay = RecordingOverlay(sensitivity: sensitivity, onAction: { [weak self] in
+                self?.handleOverlay($0)
+            })
         }
         overlay?.setSensitivity(sensitivity)
         do {
@@ -812,9 +783,21 @@ final class DictationController {
             return
         }
         isPreviewing = true
-        // Sensitivity is a dictation-side concern and the meter behaves the
-        // same either way, so the preview always wears the dictation pill.
-        overlay?.show(.recording, mode: .dictate)
+        overlay?.setHotkey(settings.hotkey)
+        overlay?.show(.recording)
+    }
+
+    /// The pill's buttons. Any of them ends a settings preview.
+    private func handleOverlay(_ action: RecordingOverlay.Action) {
+        if isPreviewing {
+            endOverlayPreview()
+            return
+        }
+        switch action {
+        case .stop: monitor?.end()
+        case .cancel: monitor?.cancel()
+        case .close: overlay?.hide()
+        }
     }
 
     private func updateOverlayPreview(sensitivity: Double) {

@@ -1,6 +1,7 @@
 import AppKit
 
-/// The bird, once, for everywhere it appears — the menu bar and the About pane.
+/// The waveform mark, once, for everywhere it appears — the menu bar, the
+/// settings sidebar, About and onboarding. Same shape as the app icon.
 ///
 /// Inlined as SVG source rather than an asset: keeping it here means the
 /// executable has no resource bundle to install alongside it, which is what
@@ -8,14 +9,12 @@ import AppKit
 enum ParrotGlyph {
     static let svg = """
     <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" \
-    viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" \
-    stroke-linecap="round" stroke-linejoin="round">\
-    <path d="M16 7h.01"/>\
-    <path d="M3.4 18H12a8 8 0 0 0 8-8V7a4 4 0 0 0-7.28-2.3L2 20"/>\
-    <path d="m20 7 2 .5-2 .5"/>\
-    <path d="M10 18v3"/>\
-    <path d="M14 17.75V21"/>\
-    <path d="M7 18a6 6 0 0 0 3.84-10.61"/>\
+    viewBox="0 0 24 24" fill="black">\
+    <rect x="2.0" y="9.5" width="2.8" height="5" rx="1.4"/>\
+    <rect x="6.3" y="5.0" width="2.8" height="14" rx="1.4"/>\
+    <rect x="10.6" y="2.0" width="2.8" height="20" rx="1.4"/>\
+    <rect x="14.9" y="7.5" width="2.8" height="9" rx="1.4"/>\
+    <rect x="19.2" y="5.5" width="2.8" height="13" rx="1.4"/>\
     </svg>
     """
 

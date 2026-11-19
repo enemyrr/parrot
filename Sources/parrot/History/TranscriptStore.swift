@@ -2,8 +2,7 @@ import Foundation
 
 struct TranscriptEntry: Codable {
     let at: Date
-    /// Straight off the ASR engine, before wordlist and cleanup. For a squawk
-    /// this is the instruction, not the answer.
+    /// Straight off the ASR engine, before wordlist and cleanup.
     let raw: String
     /// What actually got typed.
     let text: String
@@ -11,9 +10,11 @@ struct TranscriptEntry: Codable {
     let seconds: Double
     let latched: Bool
     let cleaned: Bool
-    /// Which key produced this. Absent in entries written before squawk
-    /// existed, which are all dictation.
+    /// Where this came from. Absent in older entries, which are all dictation.
     let mode: DictationMode
+    /// Bundle id of the app in front when the key went down. Absent in older
+    /// entries and file transcriptions.
+    let app: String?
 
     init(
         at: Date,
@@ -23,7 +24,8 @@ struct TranscriptEntry: Codable {
         seconds: Double,
         latched: Bool,
         cleaned: Bool,
-        mode: DictationMode = .dictate
+        mode: DictationMode = .dictate,
+        app: String? = nil
     ) {
         self.at = at
         self.raw = raw
@@ -33,6 +35,7 @@ struct TranscriptEntry: Codable {
         self.latched = latched
         self.cleaned = cleaned
         self.mode = mode
+        self.app = app
     }
 
     init(from decoder: Decoder) throws {
@@ -44,7 +47,11 @@ struct TranscriptEntry: Codable {
         seconds = try c.decode(Double.self, forKey: .seconds)
         latched = try c.decode(Bool.self, forKey: .latched)
         cleaned = try c.decode(Bool.self, forKey: .cleaned)
-        mode = try c.decodeIfPresent(DictationMode.self, forKey: .mode) ?? .dictate
+        // Unknown values, like the removed `squawk`, read as dictation rather
+        // than dropping the entry.
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+            .flatMap(DictationMode.init(rawValue:)) ?? .dictate
+        app = try c.decodeIfPresent(String.self, forKey: .app)
     }
 }
 

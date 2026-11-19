@@ -92,6 +92,30 @@ final class TranscriptStoreTests: XCTestCase {
         XCTAssertEqual(store().recent(5).map(\.text), ["a"])
     }
 
+    /// Entries written by the removed squawk mode stay in history.
+    func testRecentKeepsEntriesWithARetiredMode() {
+        try! Data(#"{"at":"2023-11-14T22:13:20Z","raw":"a","text":"b","model":"m","seconds":1,"latched":false,"cleaned":false,"mode":"squawk"}"#.utf8)
+            .write(to: url)
+        XCTAssertEqual(store().recent(5).map(\.text), ["b"])
+        XCTAssertEqual(store().recent(5).first?.mode, .dictate)
+    }
+
+    func testOldEntriesWithoutAnAppStillDecode() {
+        try! Data(#"{"at":"2023-11-14T22:13:20Z","raw":"a","text":"a","model":"m","seconds":1,"latched":false,"cleaned":false}"#.utf8)
+            .write(to: url)
+        XCTAssertEqual(store().recent(5).map(\.text), ["a"])
+        XCTAssertNil(store().recent(5).first?.app)
+    }
+
+    func testAppRoundTrips() {
+        let s = store()
+        s.append(TranscriptEntry(
+            at: Date(), raw: "a", text: "a", model: "m",
+            seconds: 1, latched: false, cleaned: false, app: "com.apple.TextEdit"
+        ))
+        XCTAssertEqual(s.recent(1).first?.app, "com.apple.TextEdit")
+    }
+
     // MARK: - append / search / prune
 
     func testAppendIsDisabledWhenHistoryIsOff() {

@@ -11,7 +11,7 @@ struct Parrot: ParsableCommand {
             Run.self, Start.self, Stop.self, Restart.self, Status.self, Logs.self,
             SettingsCommand.self, Setup.self, Doctor.self, Models.self,
             History.self, Stats.self, Key.self, Cleanup.self, Install.self,
-            OverlayPreview.self, ContextCommand.self, RosterCommand.self, SquawkCommand.self,
+            OverlayPreview.self, RosterCommand.self,
             TranscribeCommand.self,
         ],
         defaultSubcommand: Run.self
@@ -652,6 +652,32 @@ struct Cleanup: ParsableCommand {
             try command.run()
         }
     }
+}
+
+/// Bridges one async call into a synchronous `ParsableCommand.run`.
+///
+/// Pumps the main run loop while it waits instead of parking the thread on the
+/// semaphore. Work that hops to the main actor — the Hugging Face downloader
+/// reports its progress there — can only run if something is draining the main
+/// run loop, and a thread blocked in `wait()` is not. That deadlocked
+/// `parrot cleanup run` against the on-device model with no output at all.
+///
+/// The semaphore stays as the handoff, so the write in the task still happens
+/// before the read here.
+func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
+    let semaphore = DispatchSemaphore(value: 0)
+    // `nonisolated(unsafe)` rather than a lock: exactly one write happens
+    // before the semaphore is signalled, and exactly one read after.
+    nonisolated(unsafe) var result: T?
+    Task {
+        result = await operation()
+        semaphore.signal()
+    }
+    let slice = 0.02
+    while semaphore.wait(timeout: .now() + slice) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(slice))
+    }
+    return result!
 }
 
 extension DateFormatter {

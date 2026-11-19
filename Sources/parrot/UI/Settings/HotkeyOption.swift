@@ -4,7 +4,6 @@ import SwiftUI
 struct HotkeyOption: View {
     let hotkey: Hotkey
     let selected: Bool
-    var disabled = false
     /// True while the real key is physically held. The cap then does what a key
     /// does — goes down and lights — so the answer to "is parrot seeing this?"
     /// is the key itself rather than a sentence about it.
@@ -38,10 +37,9 @@ struct HotkeyOption: View {
                         lineWidth: 1
                     )
             )
-            .opacity(disabled ? 0.35 : 1)
             // Down, not up: a held key travels the way a real one does, and the
             // fill is what carries the "seen" part.
-            .scaleEffect(pressed ? 0.95 : (hovering && !selected && !disabled ? 1.03 : 1))
+            .scaleEffect(pressed ? 0.95 : (hovering && !selected ? 1.03 : 1))
             .animation(.easeOut(duration: 0.12), value: hovering)
             .animation(.spring(response: 0.28, dampingFraction: 0.7), value: selected)
             // Faster than the selection spring — this one is answering a
@@ -50,7 +48,6 @@ struct HotkeyOption: View {
             .animation(.spring(response: 0.16, dampingFraction: 0.72), value: pressed)
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
         .onHover { hovering = $0 }
         .accessibilityLabel(hotkey.displayName)
         .accessibilityValue(pressed ? "Held" : "")

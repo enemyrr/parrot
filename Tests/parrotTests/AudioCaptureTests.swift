@@ -195,6 +195,25 @@ final class AudioCaptureTests: XCTestCase {
         XCTAssertLessThan(levels[2], 0.01)
     }
 
+    /// Digital silence is what a mic that isn't delivering sends, so only
+    /// the first buffer with any signal counts as live — and only once.
+    func testGoesLiveOnTheFirstNonSilentBufferOnly() {
+        let capture = AudioCapture()
+        let converter = newConverter()
+        var lives = 0
+        capture.onLive = { _ in lives += 1 }
+        let target = AudioCapture.targetFormat
+
+        capture.process(buffer: buffer(frames: 4800, amplitude: 0), converter: converter, targetFormat: target)
+        capture.process(buffer: buffer(frames: 4800, amplitude: 0), converter: converter, targetFormat: target)
+        XCTAssertEqual(lives, 0)
+        XCTAssertEqual(capture.delivery.buffers, 2)
+
+        capture.process(buffer: buffer(frames: 4800, amplitude: 0.001), converter: converter, targetFormat: target)
+        capture.process(buffer: buffer(frames: 4800, amplitude: 0.5), converter: converter, targetFormat: target)
+        XCTAssertEqual(lives, 1)
+    }
+
     // MARK: - Capture lifecycle
 
     func testStopWithoutStartReturnsEmpty() {

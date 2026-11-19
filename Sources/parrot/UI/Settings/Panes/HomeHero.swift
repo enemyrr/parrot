@@ -42,9 +42,8 @@ struct HomeHero: View {
             Text(subline)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-                // With both squawk and latch bound the line runs long enough to
-                // wrap. Same guard every other explanatory line in the window
-                // carries, so it wraps rather than truncating to one.
+                // Wraps rather than truncating, like every other explanatory
+                // line in the window.
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, Self.bottomGap)

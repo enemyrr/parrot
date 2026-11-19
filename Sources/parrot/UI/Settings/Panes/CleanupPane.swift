@@ -107,9 +107,8 @@ struct CleanupPane: View {
 
     // MARK: - Provider
 
-    /// Unboxed, like the mode cards above it and the provider chips on the
-    /// Squawk pane: the chips draw their own edges, so a card around them is a
-    /// second border with nothing to say.
+    /// Unboxed, like the mode cards above it: the chips draw their own edges,
+    /// so a card around them is a second border with nothing to say.
     private var providerSection: some View {
         SettingsSection(header: "Provider") {
             HStack(spacing: 10) {
@@ -633,8 +632,6 @@ final class S1ModelState: ObservableObject {
 /// Picks the cleanup model from what the account can actually reach, with the
 /// text field kept as the way out — a model too new for the list endpoint, a
 /// gateway that doesn't implement it, or no key yet all end up here.
-/// Shared with the Squawk pane: both panes pick an API model the same way, and
-/// a second copy would drift the moment one of them gained a fix.
 struct ModelPicker: View {
     let provider: LLMProvider
     @Binding var model: String
@@ -736,7 +733,6 @@ struct ModelPicker: View {
 
 // MARK: - Provider option
 
-/// Shared with the Squawk pane.
 struct ProviderOption: View {
     let provider: LLMProvider
     let selected: Bool

@@ -94,7 +94,7 @@ private struct CheckRow: View {
             case .fnKey:
                 Button("Open Keyboard") { PermissionActions.openKeyboardSettings() }
                     .controlSize(.small)
-            case .model, .languages, .cleanup, .squawk:
+            case .model, .languages, .cleanup:
                 EmptyView()
             }
         }

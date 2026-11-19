@@ -12,6 +12,9 @@ final class AudioCapture {
     }
 
     static let targetSampleRate: Double = 16_000
+    /// Length of each slice `onSlices` reports, in seconds.
+    static let sliceSeconds = 0.025
+    private static let sliceLength = Int(targetSampleRate * sliceSeconds)
 
     /// Samples to keep room for between recordings — 30s at 16 kHz, ~1.9 MB.
     /// Long enough that a typical dictation never reallocates, small enough
@@ -49,11 +52,36 @@ final class AudioCapture {
     /// Called for every audio buffer with the buffer's RMS level (0…~1).
     /// Invoked on an arbitrary thread; hop to main if you touch UI.
     var onLevel: ((Float) -> Void)?
+    /// Called with the RMS of each consecutive `sliceSeconds` of audio, for the
+    /// overlay's waveform. Same thread rules as `onLevel`.
+    var onSlices: (([Float]) -> Void)?
+    /// Samples short of a full slice, carried into the next buffer so every
+    /// slice covers the same length of time.
+    private var sliceCarry: [Float] = []
+
+    /// Called once per recording, on the audio thread, when the first buffer
+    /// that isn't digital silence arrives, with the seconds since `start()`.
+    /// Exact zeros don't count: a real room is never that quiet, and a device
+    /// that is still coming up (or isn't delivering at all) sends exactly that.
+    var onLive: ((TimeInterval) -> Void)?
+    /// Delivery since `start()`, guarded by `lock`. For logging why a
+    /// microphone never went live.
+    private var startedAt: TimeInterval = 0
+    private var bufferCount = 0
+    private var firstBufferAfter: TimeInterval?
+    private var isLive = false
 
     /// CoreAudio UID of the microphone to record from. Empty or nil means the
     /// system default. Read at `start()`, so changing it takes effect on the
     /// next recording rather than mid-utterance.
     var preferredDeviceUID: String?
+
+    /// Buffers delivered since `start()`, and how long the first one took.
+    var delivery: (buffers: Int, firstAfter: TimeInterval?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (bufferCount, firstBufferAfter)
+    }
 
     /// Snapshot of what's accumulated so far, without ending the recording.
     /// Exists for tests; `stop()` is what callers want.
@@ -71,14 +99,20 @@ final class AudioCapture {
     /// and the queue hop needed to make it safe blocked the main thread on
     /// `stop()` — which got the hotkey's event tap disabled by the system for
     /// being slow, stranding recordings that could then never be ended.
-    /// Callers show the pill *after* this returns, so it never lies.
+    /// A started engine still isn't a live microphone: callers wait for
+    /// `onLive` before claiming to listen.
     func start() throws {
         guard !isRecording else { return }
 
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         samples.reserveCapacity(Self.baselineCapacity)
+        startedAt = ProcessInfo.processInfo.systemUptime
+        bufferCount = 0
+        firstBufferAfter = nil
+        isLive = false
         lock.unlock()
+        sliceCarry.removeAll()
 
         // Try the chosen microphone, then every other one, rather than giving
         // up on the first refusal.
@@ -272,14 +306,34 @@ final class AudioCapture {
         guard count > 0 else { return }
         let chunk = UnsafeBufferPointer(start: channelData[0], count: count)
 
+        let level = rms(chunk)
+        let now = ProcessInfo.processInfo.systemUptime
+
         // Append straight from the pointer — the intermediate `Array(...)` copy
         // this used to make was pure overhead on every audio callback.
         lock.lock()
         samples.append(contentsOf: chunk)
+        let elapsed = now - startedAt
+        bufferCount += 1
+        if firstBufferAfter == nil { firstBufferAfter = elapsed }
+        let wentLive = !isLive && level > 0
+        if wentLive { isLive = true }
         lock.unlock()
 
-        if let onLevel {
-            onLevel(rms(chunk))
+        // Before the level and slices, so the pill switches to recording
+        // ahead of the first bars it draws.
+        if wentLive { onLive?(elapsed) }
+        onLevel?(level)
+        if let onSlices {
+            sliceCarry.append(contentsOf: chunk)
+            var slices: [Float] = []
+            var start = 0
+            while sliceCarry.count - start >= Self.sliceLength {
+                slices.append(sliceCarry[start..<start + Self.sliceLength].withUnsafeBufferPointer { rms($0) })
+                start += Self.sliceLength
+            }
+            sliceCarry.removeFirst(start)
+            if !slices.isEmpty { onSlices(slices) }
         }
     }
 }

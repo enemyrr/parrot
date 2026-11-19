@@ -140,3 +140,46 @@ struct OpenAICleaner: TextCleaner {
         struct Detail: Decodable { let message: String }
     }
 }
+
+/// How much of `max_output_tokens` to set aside for thinking.
+///
+/// On the Responses API reasoning tokens are billed against the *same* budget
+/// as the answer, and they are spent first. Get this wrong and the request
+/// comes back `incomplete: max_output_tokens` with an empty message — the model
+/// thought its way through the entire allowance and had nothing left to write
+/// with.
+///
+/// The trap is the unset case. "Not set" omits the `reasoning` parameter, which
+/// means *the model's own default effort*, not *no reasoning* — so a reasoning
+/// model reasons anyway and needs the most headroom of all, not the least.
+/// Reserving nothing there is what broke cleanup on long dictations.
+enum OpenAIBudget {
+    static func reasoningHeadroom(effort: String) -> Int {
+        switch effort {
+        case "none": return 256
+        case "minimal": return 1_024
+        case "low": return 2_048
+        case "medium": return 4_096
+        case "high": return 8_192
+        // Unset: the model decides, so assume it decides to think.
+        default: return 4_096
+        }
+    }
+}
+
+/// Which spelling of the reasoning knob a given model actually accepts.
+///
+/// The scale was renamed under us: gpt-5-era models take
+/// `minimal|low|medium|high`, gpt-5.6 and later take
+/// `none|low|medium|high|xhigh|max` and reject `minimal` with an HTTP 400 —
+/// which made every dictation's cleanup silently fail for anyone who had
+/// picked Minimal and then upgraded models. The settings keep one stable
+/// vocabulary; this translates it per model at request time.
+enum OpenAIReasoning {
+    static func effort(_ effort: String, model: String) -> String {
+        // Prefix-matched so dated snapshots (`gpt-5.6-luna-2026-01-…`) resolve
+        // the same as their base id.
+        guard effort == "minimal", model.hasPrefix("gpt-5.6") else { return effort }
+        return "none"
+    }
+}

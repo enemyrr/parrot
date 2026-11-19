@@ -179,8 +179,7 @@ struct SettingsSection<Content: View>: View {
 }
 
 /// Rows with hairlines between them and nothing around them. A card is this
-/// plus a fill and an edge; a list that *is* its whole section — history — is
-/// just this, sitting on the page at the same inset as its label.
+/// plus a fill and an edge.
 struct DividedRowStack<Content: View>: View {
     var dividerInset: CGFloat = SettingsMetrics.rowHorizontalPadding
     @ViewBuilder var content: Content
@@ -202,28 +201,12 @@ private struct DividedRows: _VariadicView_UnaryViewRoot {
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, child in
                 child
-                // Both sides get a say: a caption row shouldn't be boxed in by
-                // the row above it either.
-                if index < rows.count - 1,
-                   !child[PlainRowTrait.self],
-                   !rows[index + 1][PlainRowTrait.self] {
+                if index < rows.count - 1 {
                     Divider()
                         .padding(.leading, dividerInset)
                 }
             }
         }
-    }
-}
-
-private struct PlainRowTrait: _ViewTraitKey {
-    static var defaultValue: Bool { false }
-}
-
-extension View {
-    /// Marks a row that shouldn't be fenced off by hairlines — a caption
-    /// heading a run of rows rather than a row in its own right.
-    func plainCardRow() -> some View {
-        _trait(PlainRowTrait.self, true)
     }
 }
 
@@ -287,10 +270,9 @@ struct SettingsCustomRow<Content: View>: View {
 /// A plain multi-line editor with a placeholder, which `TextEditor` has no
 /// notion of.
 ///
-/// Every long-text field in the window is one of these: the squawk prompt, the
-/// cleanup instructions, a category's habits, a shortcut's expansion. They were
-/// four hand-rolled boxes at three different radii on two different fills, which
-/// is four places for the next tweak to be applied to one of.
+/// Every long-text field in the window is one of these: the cleanup
+/// instructions, a category's habits, a shortcut's expansion. One shape, so the
+/// next tweak lands everywhere at once.
 struct PromptEditor: View {
     @Binding var text: String
     let placeholder: String
@@ -332,14 +314,11 @@ struct PromptEditor: View {
 
 /// What a probe read, verbatim.
 ///
-/// Squawk's context inspector and the Integrations check answer the same
-/// question — "what would you have seen just now?" — so they answer it in the
-/// same shape rather than one in a scrolling panel and one as loose text.
+/// The Integrations check's answer to "what would you have seen just now?".
 struct ProbeReport: View {
     let text: String
-    /// Past this the report scrolls in place instead of stretching the page. A
-    /// window capture can run to twenty thousand characters; an integration
-    /// roster is a dozen lines, and nesting *that* in a scroll view would be a
+    /// Past this the report scrolls in place instead of stretching the page. An
+    /// integration roster is a dozen lines, and nesting *that* in a scroll view would be a
     /// scroll trap around content that already fits.
     var maxHeight: CGFloat = 220
 

@@ -14,44 +14,80 @@ actor ParakeetTranscriber: Transcriber {
     private let language: Language?
     private var manager: AsrManager?
     private var decoderLayers = 2
+    /// The load in flight. Callers that arrive mid-load await this one rather
+    /// than starting a second: the actor is reentrant across the await, so a
+    /// dictation during warm-up used to kick off a parallel load.
+    private var loading: Task<(AsrManager, Int), Error>?
     /// Reports first-run model download/compile progress. Called on an
     /// unspecified queue — hop to the main actor before touching UI.
     private let downloadProgress: (@Sendable (DownloadProgress) -> Void)?
+    /// Returns a loaded manager and its decoder depth. Injectable for tests.
+    typealias Loader = @Sendable (
+        TranscriptionModel, (@Sendable (DownloadProgress) -> Void)?
+    ) async throws -> (AsrManager, Int)
+    private let load: Loader
 
     init(
         model: TranscriptionModel,
         language: Language? = nil,
-        downloadProgress: (@Sendable (DownloadProgress) -> Void)? = nil
+        downloadProgress: (@Sendable (DownloadProgress) -> Void)? = nil,
+        load: @escaping Loader = { try await ParakeetTranscriber.loadModels($0, progress: $1) }
     ) {
         self.modelID = model.id
         self.model = model
         self.language = language
         self.downloadProgress = downloadProgress
+        self.load = load
     }
 
     func warmUp() async throws {
         if manager != nil { return }
-        guard let engineModelID = model.engineModelID else {
+        let task: Task<(AsrManager, Int), Error>
+        if let loading {
+            task = loading
+        } else {
+            FileHandle.standardError.write(Data("loading \(model.id)...\n".utf8))
+            task = Task { [model, downloadProgress, load] in try await load(model, downloadProgress) }
+            loading = task
+        }
+        do {
+            let (manager, layers) = try await task.value
+            if self.manager == nil {
+                self.manager = manager
+                self.decoderLayers = layers
+                FileHandle.standardError.write(Data("✓ \(model.id) ready\n".utf8))
+            }
+        } catch {
+            // Leave the way open for a retry on the next call.
+            if loading == task { loading = nil }
+            throw error
+        }
+    }
+
+    static func loadModels(
+        _ model: TranscriptionModel,
+        progress: (@Sendable (DownloadProgress) -> Void)?
+    ) async throws -> (AsrManager, Int) {
+        guard model.engineModelID != nil else {
             throw TranscriberError.missingEngineID
         }
-        let version = Self.version(for: engineModelID)
-
-        FileHandle.standardError.write(Data("loading \(model.id)...\n".utf8))
         let models = try await AsrModels.downloadAndLoad(
-            version: version,
-            progressHandler: downloadProgress
+            version: model.asrVersion,
+            progressHandler: progress
         )
-        // melChunkContext is an English long-form fix that skews v3's
-        // multilingual decoder back toward its English prior; FluidAudio
-        // recommends disabling it for v3. Only matters past the ~30s
-        // chunking threshold, i.e. hands-free recordings.
-        let config = ASRConfig(melChunkContext: version == .v2)
-        let manager = AsrManager(config: config)
+        // FluidAudio picks melChunkContext per model family when left nil.
+        let manager = AsrManager(config: ASRConfig())
         try await manager.loadModels(models)
+        return (manager, models.version.decoderLayers)
+    }
 
-        self.manager = manager
-        self.decoderLayers = models.version.decoderLayers
-        FileHandle.standardError.write(Data("✓ \(model.id) ready\n".utf8))
+    /// FluidAudio rejects anything shorter than its minimum outright. Trailing
+    /// silence is what it pads to the model window with anyway, so a short but
+    /// real utterance transcribes instead of failing.
+    static func padded(_ audio: [Float]) -> [Float] {
+        let minimum = ASRConstants.minimumRequiredSamples(forSampleRate: Int(AudioCapture.targetSampleRate))
+        guard audio.count < minimum else { return audio }
+        return audio + [Float](repeating: 0, count: minimum - audio.count)
     }
 
     /// The context is ignored: the script hint is fixed at construction (the
@@ -65,7 +101,7 @@ actor ParakeetTranscriber: Transcriber {
         // Fresh decoder state per utterance — each hotkey press is independent,
         // so carrying state across would leak context between dictations.
         var state = try TdtDecoderState(decoderLayers: decoderLayers)
-        let result = try await manager.transcribe(audio, decoderState: &state, language: language)
+        let result = try await manager.transcribe(Self.padded(audio), decoderState: &state, language: language)
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -89,9 +125,5 @@ actor ParakeetTranscriber: Transcriber {
         var state = try TdtDecoderState(decoderLayers: decoderLayers)
         let result = try await manager.transcribe(url, decoderState: &state, language: language)
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func version(for engineModelID: String) -> AsrModelVersion {
-        engineModelID.hasSuffix("v2") ? .v2 : .v3
     }
 }

@@ -632,3 +632,54 @@ final class IntegrationRoutingTests: XCTestCase {
         }
     }
 }
+
+/// What the accessibility reader never reads, shared by every integration walk.
+final class ScreenReaderTests: XCTestCase {
+    /// Instructions meant for screen-reader users are not content.
+    func testAccessibilityHintsAreStripped() {
+        XCTAssertEqual(
+            ScreenReader.stripAccessibilityHints(
+                "Monday, July 13th Press enter to select a date to jump to."
+            ),
+            "Monday, July 13th"
+        )
+        XCTAssertEqual(ScreenReader.stripAccessibilityHints("Just text"), "Just text")
+    }
+
+    /// Password managers are never read, whatever the settings say.
+    func testPasswordManagersAreExcluded() {
+        for name in ["1Password", "Bitwarden", "Keychain Access"] {
+            let target = AppTarget(pid: 1, name: name, bundleID: nil)
+            XCTAssertTrue(ScreenReader.isExcluded(target), name)
+        }
+        XCTAssertFalse(
+            ScreenReader.isExcluded(AppTarget(pid: 1, name: "Mail", bundleID: "com.apple.mail"))
+        )
+    }
+
+    /// A renamed or localised window title slips past the name fragment; the
+    /// bundle id it ships under does not.
+    func testPasswordManagersAreExcludedByBundleIDAlone() {
+        let target = AppTarget(pid: 1, name: "Lösenord", bundleID: "com.1password.1password")
+        XCTAssertTrue(ScreenReader.isExcluded(target))
+    }
+
+    /// Every built-in exclusion has to be showable in settings — a name a person
+    /// recognises, and at least one id to resolve an icon from.
+    func testBuiltInExclusionsArePresentable() {
+        for entry in ScreenReader.alwaysExcluded {
+            XCTAssertFalse(entry.name.isEmpty)
+            XCTAssertFalse(entry.bundleIDs.isEmpty, entry.name)
+            XCTAssertTrue(
+                ScreenReader.isExcluded(
+                    AppTarget(pid: 1, name: entry.name, bundleID: entry.bundleIDs[0])
+                ),
+                entry.name
+            )
+        }
+    }
+
+    func testSecureTextFieldsAreNeverDescendedInto() {
+        XCTAssertTrue(ScreenReader.skippedRoles.contains("AXSecureTextField"))
+    }
+}

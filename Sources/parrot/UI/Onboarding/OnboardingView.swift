@@ -5,8 +5,8 @@ import SwiftUI
 /// The five things that have to be true before parrot can do anything, in the
 /// order they depend on each other.
 ///
-/// Deliberately short. Everything else parrot can do — cleanup, squawk, the
-/// dictionary, a second key — is something to discover later in Settings, and
+/// Deliberately short. Everything else parrot can do — cleanup, the
+/// dictionary, integrations — is something to discover later in Settings, and
 /// putting any of it here would make the one path that matters longer.
 enum OnboardingStep: Int, CaseIterable, Hashable {
     case welcome
@@ -693,9 +693,8 @@ private struct ReadyStep: View {
                 }
             }
 
-            Text("parrot is in the menu bar from here on — the bird icon has your recent "
-                + "transcripts, and Settings is where cleanup, a second key and your own "
-                + "vocabulary live.")
+            Text("parrot is in the menu bar from here on — the waveform icon has your recent "
+                + "transcripts, and Settings is where cleanup and your own vocabulary live.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

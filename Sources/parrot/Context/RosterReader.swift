@@ -4,14 +4,10 @@ import Foundation
 
 /// Walks a window for the *names* in it.
 ///
-/// A second walk rather than a mode on `ScreenReader`, and the difference is the
-/// point. `ScreenReader` collects prose in reading order and joins it into
-/// something a model can read — it produces the contents of the window. This
-/// collects short labels with their positions and throws the prose away, and
+/// Collects short labels with their positions and throws the prose away, so
 /// what comes out the far end is a list of channel names and filenames. That
-/// distinction is the reason dictation is allowed to run this at all: dictation
-/// never sends what is on your screen anywhere, and a roster is not what is on
-/// your screen.
+/// is the reason dictation is allowed to run this at all: dictation never sends
+/// what is on your screen anywhere, and a roster is not what is on your screen.
 ///
 /// Blocking and not `@MainActor`, for the same reason as `ScreenReader`: every
 /// call is IPC into another process's runloop.
@@ -19,9 +15,8 @@ enum RosterReader {
     struct Limits: Equatable {
         var maxNodes: Int
         var maxDepth: Int
-        /// Wall-clock stop. Tighter than squawk's, because this one runs on the
-        /// dictation path — where it is racing the user finishing a sentence,
-        /// not a model that is going to take seconds anyway.
+        /// Wall-clock stop. Tight, because this runs on the dictation path,
+        /// racing the user finishing a sentence.
         var deadline: TimeInterval
         /// Labels kept before the walk stops collecting. A roster is tens of
         /// names; anything past this is an app whose whole document is made of
@@ -76,8 +71,8 @@ enum RosterReader {
             return (.failed(.noAccessibility, integrationID: integration.id,
                             app: target.name, bundleID: target.bundleID), nil)
         }
-        // Same reason as `ScreenReader.capture`: AX mints autoreleased objects
-        // and this runs on a pooled thread that outlives the walk.
+        // AX mints autoreleased objects, and this runs on a pooled thread that
+        // outlives the walk.
         return autoreleasepool { readInner(target, integration: integration, limits: limits) }
     }
 

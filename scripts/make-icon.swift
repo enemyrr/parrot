@@ -1,29 +1,12 @@
 #!/usr/bin/env swift
 //
-// Renders the app icon from the same Lucide bird used in the menu bar.
-//
-// The menu-bar glyph is a thin template stroke, which would be invisible as an
-// app icon, so this draws it in white on a rounded-slate tile at the standard
-// macOS icon proportions. A designed icon should replace this; it exists so the
-// bundle doesn't ship with a blank generic-application icon.
+// Renders the app icon: the recording window's mirrored waveform on a light
+// tile, so the icon looks like what you see while dictating.
 //
 // Usage: swift scripts/make-icon.swift <output.icns>
 
 import AppKit
 import Foundation
-
-let birdSVG = """
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" \
-viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" \
-stroke-linecap="round" stroke-linejoin="round">\
-<path d="M16 7h.01"/>\
-<path d="M3.4 18H12a8 8 0 0 0 8-8V7a4 4 0 0 0-7.28-2.3L2 20"/>\
-<path d="m20 7 2 .5-2 .5"/>\
-<path d="M10 18v3"/>\
-<path d="M14 17.75V21"/>\
-<path d="M7 18a6 6 0 0 0 3.84-10.61"/>\
-</svg>
-"""
 
 guard CommandLine.arguments.count == 2 else {
     FileHandle.standardError.write(Data("usage: make-icon.swift <output.icns>\n".utf8))
@@ -31,11 +14,14 @@ guard CommandLine.arguments.count == 2 else {
 }
 let outputURL = URL(fileURLWithPath: CommandLine.arguments[1])
 
-guard let svgData = birdSVG.data(using: .utf8),
-      let bird = NSImage(data: svgData)
-else {
-    FileHandle.standardError.write(Data("couldn't parse the bird SVG\n".utf8))
-    exit(1)
+/// Bar heights as a fraction of the tile: two soft bumps, the first louder,
+/// tapering to dots at the ends like the overlay's waveform.
+let bars: [CGFloat] = (0..<11).map { i in
+    let x = CGFloat(i) / 10
+    let bump = { (center: CGFloat, width: CGFloat, height: CGFloat) in
+        height * exp(-pow((x - center) / width, 2))
+    }
+    return max(0.035, bump(0.36, 0.17, 0.52) + bump(0.76, 0.12, 0.30))
 }
 
 /// Draw one square icon at `size` points.
@@ -60,22 +46,27 @@ func renderIcon(size: CGFloat) -> NSBitmapImageRep? {
     let radius = tile.width * 0.2237
     let tilePath = NSBezierPath(roundedRect: tile, xRadius: radius, yRadius: radius)
 
-    // Near-black. The top lift is deliberately slight — just enough to keep
-    // the tile from reading as a flat cutout against the light installer
-    // background, without turning into a visible grey band.
     NSGradient(
-        starting: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1),
-        ending: NSColor(srgbRed: 0.015, green: 0.015, blue: 0.02, alpha: 1)
+        starting: NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1),
+        ending: NSColor(srgbRed: 0.89, green: 0.89, blue: 0.90, alpha: 1)
     )?.draw(in: tilePath, angle: -90)
+    NSColor(white: 0, alpha: 0.08).setStroke()
+    tilePath.lineWidth = max(1, size / 512)
+    tilePath.stroke()
 
-    // Bird centred at ~54% of the tile, optically nudged up a touch.
-    let glyph = tile.width * 0.54
-    let rect = NSRect(
-        x: tile.midX - glyph / 2,
-        y: tile.midY - glyph / 2 + tile.height * 0.02,
-        width: glyph, height: glyph
-    )
-    bird.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+    // Thicker than the overlay's bars so the shape survives at 16px.
+    let span = tile.width * 0.66
+    let pitch = span / CGFloat(bars.count - 1)
+    let barWidth = pitch * 0.52
+    for (i, height) in bars.enumerated() {
+        let h = max(barWidth, tile.height * height)
+        let x = tile.midX - span / 2 + CGFloat(i) * pitch - barWidth / 2
+        let rect = NSRect(x: x, y: tile.midY - h / 2, width: barWidth, height: h)
+        // Louder bars darker, as in the overlay.
+        let level = min(1, height / 0.5)
+        NSColor(white: 0.62 - 0.6 * level, alpha: 1).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
+    }
 
     return rep
 }

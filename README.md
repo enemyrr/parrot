@@ -2,8 +2,6 @@
 
 A macOS dictation app that lives in the menu bar. Hold a key, talk, and the words land at your cursor — transcribed on the Neural Engine, in whatever app you're already in.
 
-Hold the *other* key and what you say becomes an instruction instead: parrot reads the thread you're looking at and writes the answer. That's **squawk**.
-
 ## Install
 
 ```sh
@@ -15,7 +13,7 @@ Or grab `parrot.dmg` from [Releases](https://github.com/enemyrr/parrot/releases)
 
 On first launch parrot walks you through five steps: microphone, Accessibility, your key, and a scratch field to say something into. The model downloads with a progress bar while you do it. Nothing to configure by hand.
 
-**Requires:** macOS 14+ on Apple Silicon (M1 or newer). Transcription runs on the Apple Neural Engine via CoreML, so the installer refuses to run on Intel. The on-device *writing* model (Apple Intelligence, used by cleanup and squawk) needs macOS 26 — everything else works without it, and cleanup has a second on-device option, s1-mini, that doesn't.
+**Requires:** macOS 14+ on Apple Silicon (M1 or newer). Transcription runs on the Apple Neural Engine via CoreML, so the installer refuses to run on Intel. The on-device cleanup model (Apple Intelligence) needs macOS 26 — everything else works without it, and cleanup has a second on-device option, s1-mini, that doesn't.
 
 The script install drops the binary in `/usr/local/bin/parrot`. The `.app` bundles the same binary at `parrot.app/Contents/MacOS/parrot`, so every command below works either way.
 
@@ -28,7 +26,7 @@ The script install drops the binary in `/usr/local/bin/parrot`. The `.app` bundl
    - **Double-tap `fn`** — hands-free. Recording stays on; tap once more to stop.
 4. **The transcript types itself in at the cursor.** A pill at the bottom of the screen shows the mic is hot, with a lock in hands-free mode.
 
-Press **Escape** while recording to throw the capture away. Pressing an ordinary shortcut while holding a bare modifier — `⌃C` while `⌃` is your squawk key — also throws the recording away, so your shortcuts keep working.
+Press **Escape** while recording to throw the capture away. Pressing an ordinary shortcut while holding a bare modifier — `⌃C` while `⌃` is your key — also throws the recording away, so your shortcuts keep working.
 
 There is no record button, no stop button, no send. The key is the whole interface.
 
@@ -38,68 +36,15 @@ There is no record button, no stop button, no send. The key is the whole interfa
 
 Any bare modifier — Fn, Option, Control, Command, Shift — or a recorded shortcut like ⌃⌥Space or F13. A recorded shortcut needs a modifier, or has to be a function key: parrot watches the keyboard but never intercepts it, so a bare letter would type itself across the screen while you talked.
 
-## Squawk
-
-Dictation types what you say. **Squawk answers for you.**
-
-Hold **`⌃`** instead of `fn`, and what you say becomes an instruction:
-
-> *"answer this, say ten o'clock works"*
-> *"rewrite this in a friendlier tone"*
-> *"reply that we can't make the deadline, and offer the fifteenth"*
-
-It reads the app you're in — the thread you're looking at, the draft you've started, whatever you've selected — and writes the answer at your cursor. If you had text selected, the answer replaces it; otherwise it goes in at the cursor.
-
-The point is that **you** decide the substance. Other tools guess what you meant and get it wrong the moment a question has two possible answers; here you say which one, in three words, and it writes the rest.
-
-The pill tells the two apart by colour and shape: dictation is a scrolling bar meter in cool blue, squawk is a single wave in warm amber. While the model is working it turns violet — that's the wait with no predictable length, and it's the only one worth flagging.
-
-Squawk is **off by default**. Turn it on and pick its model in the **Squawk** pane.
-
-### What it can see
-
-Only the app in front, and only while you're holding the key. In order:
-
-1. Your selection, if there is one.
-2. The field the cursor is in.
-3. The readable text of the focused window, filtered and capped.
-
-Password managers, the login window, and any secure text field are never read — that isn't configurable. You can exclude any other app by bundle id.
-
-To see exactly what would be sent:
-
-```sh
-parrot context            # what squawk would read from the app in front
-parrot context --app Mail # …from a named app, without switching to it
-parrot context --tree     # the raw accessibility tree, for tuning
-```
-
-Browsers and Electron apps (Chrome, Slack, VS Code, Discord) build an accessibility tree only when asked. parrot asks — once per app, and never with the flag that disturbs a field you're typing in. You can turn that off, at the cost of those apps returning nothing.
-
-Nothing read off the screen is ever written to history.
-
-### Running one without talking
-
-```sh
-parrot squawk --dry-run "answer this, ten o'clock works"
-parrot squawk --show-prompt "rewrite this"     # the exact prompt that gets sent
-parrot squawk "reply that Tuesday works"       # types it for real, after 3s
-```
-
 ## Style
 
-Both features write, so both write as the same person. That lives in one place: **Style**, a tab bar of *categories*.
+**Style** tells cleanup how you write, per kind of writing. It is a tab bar of *categories*.
 
-A category is a kind of writing — Email, Work messages, Casual messages — and it owns the apps it claims, a **tone**, a **length**, and a paragraph of **notes**. Mail gets full sentences and a sign-off; Messages gets one lowercase line. The last tab is a catch-all that can't be deleted, so an app you never set up still has an answer.
+A category is a kind of writing — Email, Work messages, Casual messages — and it owns the apps it claims, a **tone**, and a paragraph of **notes**. Mail gets full sentences and a sign-off; Messages gets one lowercase line. The last tab is a catch-all that can't be deleted, so an app you never set up still has an answer.
 
-Tone and length are picked by reading the same message written three ways, side by side, rather than from adjectives.
+You pick a tone by reading the same message written three ways, side by side, rather than from adjectives.
 
-The two consumers get different slices, and the split is deliberate:
-
-- **Squawk** gets all of it — tone, length, notes, and "about you".
-- **Cleanup** only gets what it's allowed to change: tone rules that ask for different punctuation and casing, never different words. Length and "about you" never reach it — how much you meant to say was decided when you said it.
-
-**About you** ("I'm Andreas, I run a staffing company, I sign off with just my first name") is squawk's alone and is edited on the Squawk pane. Repairing a transcript never needs to know who said it.
+Cleanup only gets what it's allowed to change: tone rules that ask for different punctuation and casing, never different words.
 
 ## Transcribe a file
 
@@ -210,9 +155,8 @@ One window — `parrot settings`, or **Settings…** under the menu bar icon (`�
 | Pane | What's in it |
 |---|---|
 | **Home** | The key, your usage totals, recent transcripts, and the settings themselves: model, languages, microphone, mute-while-dictating, launch at login. Meter sensitivity, storage, usage counting and the log live under **Advanced** |
-| **Squawk** | Whether it's on, its key, the model behind it, what it knows about you, and what it may read |
 | **Cleanup** | Raw vs cleaned, provider, model, when to run it, the prompt |
-| **Style** | Categories: apps, tone, length, notes |
+| **Style** | Categories: apps, tone, notes |
 | **Dictionary** | Corrections and vocabulary, plus spoken shortcuts |
 | **Integrations** | Which apps parrot reads names from, and whether each is working right now |
 | **About** | Behind the parrot glyph under the sidebar. **Permissions** (microphone, Accessibility, the Fn mapping, re-checked live) and **Accounts** (API keys, and what's using each) open as sheets from here, as does starting over |
@@ -273,7 +217,7 @@ Logs live in `~/Library/Logs/parrot/`.
 ```sh
 parrot                           # run in the foreground (^C to quit)
 parrot settings                  # open the settings window
-parrot settings --pane squawk    # …on a particular pane
+parrot settings --pane cleanup   # …on a particular pane
 parrot setup                     # the guided first run, again
 parrot start | stop | restart    # background daemon control
 parrot status | logs             # is it running, and what has it been doing
@@ -285,9 +229,7 @@ parrot history [search|clear]    # browse past transcriptions
 parrot stats [reset]             # how much you've dictated
 parrot key set | clear | list    # provider API keys, in the Keychain
 parrot cleanup run <text>        # run the cleanup pass on demand
-parrot context [--app|--tree]    # what squawk would read off the screen
 parrot roster [--app|--nodes]    # what an integration would find in an app
-parrot squawk <instruction>      # a squawk without the microphone
 parrot overlay-preview           # the pill, against your live mic
 ```
 
@@ -307,7 +249,6 @@ parrot --debug-hotkey            # print every keyboard event the tap sees
 
 - **Audio** stays on the Mac unless you deliberately pick `gpt-transcribe` — that goes for a file you hand it as much as for the microphone.
 - **Dictation** reads one thing about the app in front: its bundle id, for matching a style category. Turn integrations on and it also reads the *names* in the window — never the prose, never stored.
-- **Squawk** reads the front window's contents, only while you hold the key, only when it's switched on, and sends them off the machine only if you picked a remote provider. Never stored.
 - **Cleanup** sends the transcript to whichever provider you chose. s1-mini and Apple's run on-device; s1-mini reaches the network once, to download its weights.
 - **Never read, at any setting**: 1Password, Bitwarden, LastPass, Dashlane, KeePass, Keychain Access, the login window, parrot itself, and any secure text field at any depth.
 - **Keys** live in the Keychain. **History** is a local `0600` file you can clear or switch off.
@@ -328,7 +269,7 @@ swift build -c release
 
 Produces `dist/parrot.app` and a drag-to-install `dist/parrot-<version>.dmg`.
 
-Both the app icon and the DMG background are rendered at build time from the same bird glyph the menu bar uses (`scripts/make-icon.swift`, `scripts/make-dmg-background.swift`), so there's no binary asset in the repo.
+The app icon and the DMG background are rendered at build time (`scripts/make-icon.swift`, `scripts/make-dmg-background.swift`), so there's no binary asset in the repo. The icon uses the same waveform as the menu bar glyph.
 
 Signing picks up a "Developer ID Application" cert automatically; set `SIGN_IDENTITY` to pin a specific one. Notarizing needs credentials stored once:
 
@@ -346,10 +287,10 @@ Only a notarized build opens on someone else's Mac without Gatekeeper blocking i
 - **AVAudioEngine** / **CoreAudio HAL** — mic capture and device enumeration
 - **CGEventTap** — global hotkey, listen-only
 - **CGEvent** — text injection at the cursor
-- **Accessibility (AX)** — reading the screen for squawk, and names for integrations
+- **Accessibility (AX)** — reading names for integrations
 - **NSWindow** (borderless, click-through) — the recording pill
 - **SwiftUI** — settings, onboarding and the pill's contents
-- **FoundationModels** — the on-device provider for cleanup and squawk (macOS 26+)
+- **FoundationModels** — an on-device provider for cleanup (macOS 26+)
 - **[mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm)** — runs s1-mini on the GPU through MLX
 
 See [docs/architecture.md](docs/architecture.md) for why it's shaped this way.

@@ -5,10 +5,9 @@ import SwiftUI
 /// I just dictate?" is the question the window gets opened for, so the answer
 /// shouldn't be a sidebar click away.
 ///
-/// The list is the whole surface. Sorting and deleting hide behind the
-/// ellipsis, searching appears only once there is enough to search, and the
-/// switches that govern storage live under Advanced — none of them are why
-/// anyone scrolls down here.
+/// One card per transcript. Sorting and deleting hide behind the ellipsis,
+/// searching appears only once there is enough to search, and the switches
+/// that govern storage live under Advanced.
 struct HistorySection: View {
     @ObservedObject var store: SettingsStore
     @StateObject private var data = HistoryData()
@@ -20,7 +19,7 @@ struct HistorySection: View {
             header
 
             if store.settings.history.enabled {
-                listCard
+                list
                 footer
             } else {
                 offCard
@@ -102,18 +101,15 @@ struct HistorySection: View {
 
     // MARK: - List
 
-    /// No card. The list is the entire section, so a fill and an edge fence it
-    /// off from nothing — and they pushed every row 10pt to the right of the
-    /// "History" label heading it. The hairlines already separate the rows.
-    private var listCard: some View {
-        DividedRowStack(dividerInset: SettingsMetrics.labelInset) {
+    /// Each transcript on its own card, grouped under day headings.
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if data.items.isEmpty {
-                SettingsCustomRow(verticalPadding: 18, horizontalPadding: SettingsMetrics.labelInset) {
-                    Text(emptyMessage)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
+                Text(emptyMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 18)
             } else {
                 ForEach(Array(data.items.enumerated()), id: \.element.id) { index, item in
                     switch item.kind {
@@ -126,12 +122,11 @@ struct HistorySection: View {
             }
 
             if data.hasMore {
-                SettingsCustomRow(verticalPadding: 8, horizontalPadding: SettingsMetrics.labelInset) {
-                    Button("Show \(data.nextPageSize) more") { data.showMore() }
-                        .buttonStyle(.link)
-                        .font(.system(size: 12))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
+                Button("Show \(data.nextPageSize) more") { data.showMore() }
+                    .buttonStyle(.link)
+                    .font(.system(size: 12))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 4)
             }
         }
     }
@@ -168,38 +163,21 @@ struct HistorySection: View {
     }
 }
 
-/// A day's worth of transcripts starts here. Every stamp in the list below is
-/// a bare time, so without this "09:12" from today and "09:12" from a fortnight
-/// ago look identical — which is exactly how a list showing the wrong end of
-/// the file managed to look plausible.
-///
-/// Just the words, unfenced: hairlines above and below turned a caption into
-/// something that read like an empty row.
+/// "Today", "Yesterday", a weekday or a date above a run of cards.
 private struct DayHeaderRow: View {
     let label: String
-    /// The first heading already has the section label above it; 14pt on top of
-    /// that reads as a hole rather than as the space between two days.
     var isFirst = false
 
     var body: some View {
-        SettingsCustomRow(verticalPadding: 0, horizontalPadding: SettingsMetrics.labelInset) {
-            Text(label.uppercased())
-                .font(.system(size: 9, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(.tertiary)
-                .padding(.top, isFirst ? 2 : 14)
-                .padding(.bottom, 4)
-        }
-        .plainCardRow()
+        Text(label)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.leading, SettingsMetrics.labelInset)
+            .padding(.top, isFirst ? 2 : 10)
     }
 }
 
-/// The transcript on one line, what it cost on the next.
-///
-/// The old single-line version spent a third of its width on a timestamp column
-/// and an icon column, leaving the text — the only reason anyone opens this
-/// list — clipped in the middle. Now the text gets the full width and the
-/// details sit under it in a quieter register.
+/// The transcript, then where it went and when. Click to expand; copy on hover.
 private struct TranscriptRow: View {
     let entry: TranscriptEntry
 
@@ -209,55 +187,57 @@ private struct TranscriptRow: View {
 
     private var showsRaw: Bool { entry.cleaned && entry.raw != entry.text }
 
-    var body: some View {
-        SettingsCustomRow(verticalPadding: 9, horizontalPadding: SettingsMetrics.labelInset) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(entry.text)
-                        .font(.system(size: 12.5))
-                        .lineLimit(expanded ? nil : 2)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    copyButton
-                        .padding(.top, 1)
-                }
-
-                metaLine
-
-                if expanded, showsRaw {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("BEFORE CLEANUP")
-                            .font(.system(size: 9, weight: .semibold))
-                            .tracking(0.6)
-                            .foregroundStyle(.tertiary)
-                        Text(entry.raw)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.top, 3)
-                }
-            }
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-            .onTapGesture {
-                withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
-            }
-        }
-        // Rounded now that there is no card edge for a square highlight to run
-        // into — on the bare page it would read as a band across the window.
-        .background(
-            RoundedRectangle(cornerRadius: SettingsMetrics.chipCornerRadius, style: .continuous)
-                .fill(hovering ? Color.primary.opacity(0.035) : .clear)
-        )
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: SettingsMetrics.cardCornerRadius, style: .continuous)
     }
 
-    /// Copy rather than re-inject: focus has long since gone back to whatever
-    /// was underneath, and typing into it uninvited is the worse surprise.
-    /// Its own button now — clicking the row expands, and one gesture can't
-    /// sensibly mean both.
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(entry.text)
+                    .font(.system(size: 13))
+                    .lineLimit(expanded ? nil : 2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                copyButton
+            }
+
+            metaLine
+
+            if expanded, showsRaw {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("BEFORE CLEANUP")
+                        .font(.system(size: 9, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundStyle(.tertiary)
+                    Text(entry.raw)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, 3)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            shape.fill(SettingsPalette.cardBackground)
+            shape.fill(Color.primary.opacity(hovering ? 0.025 : 0))
+        }
+        .overlay(shape.strokeBorder(SettingsPalette.cardBorder, lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.04), radius: 1.5, y: 1)
+        .contentShape(shape)
+        .onHover { hovering = $0 }
+        .onTapGesture {
+            withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+        }
+    }
+
+    /// Copy rather than re-inject: focus has long since moved on. Its own
+    /// button, since clicking the card expands it.
     private var copyButton: some View {
         Button(action: copy) {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -272,42 +252,65 @@ private struct TranscriptRow: View {
         .accessibilityLabel("Copy transcript")
     }
 
+    /// App and relative time on the left, the details on the right.
     private var metaLine: some View {
         HStack(spacing: 5) {
-            Text(DateFormatter.menuStamp.string(from: entry.at))
-                .monospacedDigit()
-            separator
-            Text(Stats.duration(entry.seconds))
-            separator
-            Text("\(StatsStore.wordCount(entry.text)) words")
+            if let app = entry.app {
+                let identity = AppCatalog.identity(for: app)
+                AppIcon(identity: identity, size: 14)
+                Text(identity.name)
+                    .lineLimit(1)
+                separator
+            }
+
+            TimelineView(.everyMinute) { context in
+                Text(Self.relativeStamp(entry.at, now: context.date))
+                    .monospacedDigit()
+            }
+            .help(entry.at.formatted(date: .abbreviated, time: .shortened))
 
             if entry.latched {
-                separator
-                Label("hands-free", systemImage: "lock.fill")
-                    .labelStyle(.iconOnly)
+                Image(systemName: "lock.fill")
                     .help("Recorded hands-free")
+                    .accessibilityLabel("hands-free")
             }
             if entry.cleaned {
-                separator
-                Label("cleaned up", systemImage: "sparkles")
-                    .labelStyle(.iconOnly)
+                Image(systemName: "sparkles")
                     .help(showsRaw ? "Cleaned up — click to see the raw text" : "Cleaned up")
+                    .accessibilityLabel("cleaned up")
             }
 
             Spacer(minLength: 8)
 
-            if expanded {
-                Text(Self.modelLabel(entry.model))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            Group {
+                if expanded {
+                    Text(Self.modelLabel(entry.model))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    separator
+                }
+                Text(Stats.duration(entry.seconds))
+                separator
+                Text("\(StatsStore.wordCount(entry.text)) words")
             }
+            .foregroundStyle(.tertiary)
         }
-        .font(.system(size: 10))
-        .foregroundStyle(.tertiary)
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
     }
 
     private var separator: some View {
-        Text("·").foregroundStyle(.quaternary)
+        Text("·").foregroundStyle(.tertiary)
+    }
+
+    /// "3m ago" within the hour, "2h ago" within the day, the clock time
+    /// before that (the day heading carries the date).
+    private static func relativeStamp(_ date: Date, now: Date) -> String {
+        let minutes = Int(now.timeIntervalSince(date) / 60)
+        if minutes < 1 { return "just now" }
+        if minutes < 60 { return "\(minutes)m ago" }
+        if Calendar.current.isDate(date, inSameDayAs: now) { return "\(minutes / 60)h ago" }
+        return DateFormatter.menuStamp.string(from: date)
     }
 
     private static func modelLabel(_ id: String) -> String {
@@ -364,9 +367,8 @@ private struct SearchField: View {
     }
 }
 
-/// One line in the list: either a transcript or the day heading above a run of
-/// them. Flattened into a single array so the card's divider logic sees them
-/// as ordinary sibling rows.
+/// One item in the list: either a transcript or the day heading above a run of
+/// them.
 private struct HistoryItem: Identifiable {
     enum Kind {
         case day(String)

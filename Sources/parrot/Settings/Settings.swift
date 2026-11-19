@@ -17,9 +17,7 @@ struct Settings: Codable, Equatable {
     var audio: AudioSettings
     var hotkey: Hotkey
     var latch: LatchSettings
-    var squawk: SquawkSettings
-    /// How you sound, shared by both paths. See `StyleSettings` — it used to
-    /// live inside `squawk`, which is why decoding has a migration for it.
+    /// How you sound. See `StyleSettings`.
     var style: StyleSettings
     var cleanup: CleanupSettings
     var wordlist: WordlistSettings
@@ -35,12 +33,11 @@ struct Settings: Codable, Equatable {
     var overlay: OverlaySettings
 
     static let `default` = Settings(
-        model: ModelRegistry.recommended()?.id ?? "parakeet-v3",
+        model: ModelRegistry.recommended()?.id ?? "parakeet-ultra",
         languages: [],
         audio: .default,
         hotkey: .fn,
         latch: .default,
-        squawk: .default,
         style: .default,
         cleanup: .default,
         wordlist: .default,
@@ -53,7 +50,8 @@ struct Settings: Codable, Equatable {
 
     /// Decoding tolerates a missing key everywhere. A settings blob written by
     /// an older build gains the new field's default rather than failing to load
-    /// and silently resetting everything the user had configured.
+    /// and silently resetting everything the user had configured. Keys no
+    /// longer read, like the removed `squawk`, are ignored.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Settings.default
@@ -62,26 +60,15 @@ struct Settings: Codable, Equatable {
         audio = try c.decodeIfPresent(AudioSettings.self, forKey: .audio) ?? d.audio
         hotkey = try c.decodeIfPresent(Hotkey.self, forKey: .hotkey) ?? d.hotkey
         latch = try c.decodeIfPresent(LatchSettings.self, forKey: .latch) ?? d.latch
-        squawk = try c.decodeIfPresent(SquawkSettings.self, forKey: .squawk) ?? d.squawk
-        // "About you" and the per-app profiles used to be squawk's alone. A blob
-        // written before they moved has no `style` key at all, and reading them
-        // back out of `squawk` is the difference between an upgrade that keeps
-        // what someone wrote and one that silently resets it.
+        // The per-app profiles used to live inside the old `squawk` object. A
+        // blob written before they moved has no `style` key at all, and reading
+        // them back out of there keeps what someone wrote.
         if let stored = try c.decodeIfPresent(StyleSettings.self, forKey: .style) {
             style = stored
-        } else if let legacy = try c.decodeIfPresent(LegacyStyle.self, forKey: .squawk),
-            legacy.about != nil || legacy.profiles != nil
+        } else if let profiles = try decoder.container(keyedBy: LegacyKeys.self)
+            .decodeIfPresent(LegacyStyle.self, forKey: .squawk)?.profiles
         {
-            style = StyleSettings(
-                // Only a blob that actually carried profiles gets them turned
-                // into categories. One that never had the key keeps the
-                // starters, rather than being migrated down to a single
-                // catch-all because it had nothing to migrate.
-                categories: legacy.profiles.map {
-                    StyleSettings.migrating(tone: .formal, length: .natural, profiles: $0)
-                } ?? d.style.categories,
-                about: legacy.about ?? d.style.about
-            )
+            style = StyleSettings(categories: StyleSettings.migrating(tone: .formal, profiles: profiles))
         } else {
             style = d.style
         }
@@ -101,7 +88,6 @@ struct Settings: Codable, Equatable {
         audio: AudioSettings,
         hotkey: Hotkey,
         latch: LatchSettings,
-        squawk: SquawkSettings,
         style: StyleSettings,
         cleanup: CleanupSettings,
         wordlist: WordlistSettings,
@@ -116,7 +102,6 @@ struct Settings: Codable, Equatable {
         self.audio = audio
         self.hotkey = hotkey
         self.latch = latch
-        self.squawk = squawk
         self.style = style
         self.cleanup = cleanup
         self.wordlist = wordlist
@@ -137,13 +122,13 @@ struct Settings: Codable, Equatable {
     }
 }
 
-/// The two fields that moved out of `squawk` and into `style`.
-///
-/// Both are gone from `SquawkSettings`, so nothing decodes them any more — this
-/// reads the old shape out of the same JSON object one time, on the first load
-/// after the upgrade, and is never written back.
+/// Read once from the old `squawk` object on the first load after the upgrade,
+/// and never written back.
+private enum LegacyKeys: String, CodingKey {
+    case squawk
+}
+
 private struct LegacyStyle: Decodable {
-    let about: String?
     let profiles: [LegacyProfile]?
 }
 
@@ -209,14 +194,10 @@ struct LatchSettings: Codable, Equatable {
     }
 }
 
-/// What a recording is *for*. Chosen by which hotkey started it, and carried
-/// all the way through to the pill so the two are never mistaken for each other.
+/// Where a history entry came from.
 enum DictationMode: String, Codable, Equatable, CaseIterable {
-    /// Speech becomes text, verbatim. The original parrot.
+    /// Speech from the hotkey, typed at the cursor.
     case dictate
-    /// Speech is an instruction. What lands at the cursor is a model's answer,
-    /// written against what's on screen.
-    case squawk
     /// A recording off disk rather than off the microphone. No key produced it,
     /// and nothing was typed at a cursor — see `FileTranscription`.
     case file
@@ -224,119 +205,13 @@ enum DictationMode: String, Codable, Equatable, CaseIterable {
     var displayName: String {
         switch self {
         case .dictate: return "Dictation"
-        case .squawk: return "Squawk"
         case .file: return "File"
         }
     }
 }
 
-/// The second hotkey, and what it does.
-///
-/// Off by default, and deliberately so: squawk is the one path that reads the
-/// screen. Nothing about it runs — no context capture, no second key registered
-/// — until someone turns it on.
-struct SquawkSettings: Codable, Equatable {
-    var enabled: Bool
-    /// Held or double-tapped exactly like the dictation key. Must resolve to
-    /// something other than `Settings.hotkey`; see `isUsable(alongside:)`.
-    var hotkey: Hotkey
-    /// Independent of the cleanup provider on purpose: cleanup wants something
-    /// fast and cheap that fixes punctuation, squawk wants something that can
-    /// write. They are rarely the same model.
-    var provider: LLMProvider
-    /// Empty means the provider's own default.
-    var model: String
-    var reasoningEffort: ReasoningEffort
-    /// Longer than cleanup's, because this one writes rather than repairs.
-    var timeoutS: Double
-    /// A runaway answer becomes a runaway paste. Characters, not tokens —
-    /// what matters is how much text lands in the field.
-    var maxCharacters: Int
-    /// Empty means the built-in base prompt.
-    ///
-    /// Who you are and how each app should be written for are *not* here — they
-    /// are in `StyleSettings`, because dictation needs them too.
-    var prompt: String
-    /// Bundle IDs never read from, on top of the ones that are always excluded.
-    var excludedBundleIDs: [String]
-    var context: ContextSettings
-
-    static let `default` = SquawkSettings(
-        enabled: false,
-        hotkey: .control,
-        // Matches the cleanup default, and for the same reason: on-device means
-        // the screen contents never leave the Mac. It is the weakest writer of
-        // the three, and it is the only one that needs no key and no decision.
-        provider: .apple,
-        model: "",
-        reasoningEffort: .unset,
-        timeoutS: 25,
-        maxCharacters: 4000,
-        prompt: "",
-        excludedBundleIDs: [],
-        context: .default
-    )
-
-    init(
-        enabled: Bool,
-        hotkey: Hotkey,
-        provider: LLMProvider,
-        model: String,
-        reasoningEffort: ReasoningEffort,
-        timeoutS: Double,
-        maxCharacters: Int,
-        prompt: String,
-        excludedBundleIDs: [String],
-        context: ContextSettings
-    ) {
-        self.enabled = enabled
-        self.hotkey = hotkey
-        self.provider = provider
-        self.model = model
-        self.reasoningEffort = reasoningEffort
-        self.timeoutS = timeoutS
-        self.maxCharacters = maxCharacters
-        self.prompt = prompt
-        self.excludedBundleIDs = excludedBundleIDs
-        self.context = context
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = SquawkSettings.default
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
-        hotkey = try c.decodeIfPresent(Hotkey.self, forKey: .hotkey) ?? d.hotkey
-        provider = try c.decodeIfPresent(LLMProvider.self, forKey: .provider) ?? d.provider
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? d.model
-        reasoningEffort = try c.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
-            ?? d.reasoningEffort
-        timeoutS = try c.decodeIfPresent(Double.self, forKey: .timeoutS) ?? d.timeoutS
-        maxCharacters = try c.decodeIfPresent(Int.self, forKey: .maxCharacters) ?? d.maxCharacters
-        prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? d.prompt
-        excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs)
-            ?? d.excludedBundleIDs
-        context = try c.decodeIfPresent(ContextSettings.self, forKey: .context) ?? d.context
-    }
-
-    func isExcluded(bundleID: String?) -> Bool {
-        guard let bundleID else { return false }
-        return BundleIDPattern.matches(any: excludedBundleIDs, bundleID)
-    }
-
-    /// Two hotkeys that are the same key can't be told apart, and the monitor
-    /// would hand every press to whichever binding it looked at first. Checked
-    /// here rather than in the pane so the daemon refuses it too.
-    func isUsable(alongside dictation: Hotkey) -> Bool {
-        hotkey.isUsable && hotkey != dictation
-    }
-}
-
 /// Bundle id matching, with the one wildcard the settings file allows: a
 /// trailing `*`, so `com.google.Chrome*` claims the helper processes too.
-///
-/// Shared, because a pattern typed into a style profile and the same pattern
-/// typed into the never-read list have to mean the same thing — an exclusion
-/// that quietly refuses the wildcard is an exclusion that doesn't hold.
 enum BundleIDPattern {
     static func matches(_ pattern: String, _ bundleID: String) -> Bool {
         guard pattern.hasSuffix("*") else {
@@ -348,47 +223,6 @@ enum BundleIDPattern {
 
     static func matches(any patterns: [String], _ bundleID: String) -> Bool {
         patterns.contains { matches($0, bundleID) }
-    }
-}
-
-/// How much of the screen squawk is allowed to read.
-struct ContextSettings: Codable, Equatable {
-    /// Read the whole window, not just the selection and the focused field.
-    /// The thing that makes "answer this email" work without selecting it
-    /// first — and the thing to turn off if that is more than you want sent.
-    var readWindow: Bool
-    var maxCharacters: Int
-    /// Ask Chromium apps to build an accessibility tree. Off means browsers and
-    /// Electron apps return nothing; on has a known side effect with window
-    /// managers. See `ScreenReader`.
-    var enhanceChromium: Bool
-
-    static let `default` = ContextSettings(
-        readWindow: true,
-        maxCharacters: 6000,
-        enhanceChromium: true
-    )
-
-    init(readWindow: Bool, maxCharacters: Int, enhanceChromium: Bool) {
-        self.readWindow = readWindow
-        self.maxCharacters = maxCharacters
-        self.enhanceChromium = enhanceChromium
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = ContextSettings.default
-        readWindow = try c.decodeIfPresent(Bool.self, forKey: .readWindow) ?? d.readWindow
-        maxCharacters = try c.decodeIfPresent(Int.self, forKey: .maxCharacters) ?? d.maxCharacters
-        enhanceChromium = try c.decodeIfPresent(Bool.self, forKey: .enhanceChromium)
-            ?? d.enhanceChromium
-    }
-
-    var limits: ScreenReader.Limits {
-        var limits = ScreenReader.Limits.default
-        limits.maxCharacters = maxCharacters
-        limits.enhanceChromium = enhanceChromium
-        return limits
     }
 }
 
@@ -412,7 +246,7 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
     var blurb: String {
         switch self {
         case .apple: return "On-device. No key, no network, no cost. Needs macOS 26."
-        case .s1: return "On-device. Cleanup only, and it can't answer back."
+        case .s1: return "On-device. Fine-tuned for cleanup."
         case .anthropic: return "Claude, over the API. Needs a key."
         case .openai: return "GPT, over the API. Needs a key."
         }
@@ -435,16 +269,6 @@ enum LLMProvider: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return AnthropicCleaner.defaultModel
         case .openai: return OpenAICleaner.defaultModel
         }
-    }
-
-    /// Whether the provider can be asked a question and answer it.
-    ///
-    /// False for s1-mini, which is the whole reason to pick it for cleanup and
-    /// the whole reason squawk can't use it: it was fine-tuned until it could
-    /// only rewrite a transcript, so an instruction reaches it as more text to
-    /// punctuate. The Squawk pane offers the providers this is true of.
-    var followsInstructions: Bool {
-        self != .s1
     }
 
     /// Whether cleanup can send it a prompt of the user's own.
@@ -621,8 +445,8 @@ struct WordlistSettings: Codable, Equatable {
 /// Names read off the app you're dictating into, and what is done with them.
 ///
 /// **Off by default, and that is not timidity.** Everywhere else in parrot,
-/// dictation reads exactly one thing about the app in front — its bundle id —
-/// and squawk is the path that reads windows. This crosses that line, so it is
+/// dictation reads exactly one thing about the app in front — its bundle id.
+/// This crosses that line, so it is
 /// something the user turns on rather than something they discover has been
 /// happening. What crosses it is narrow: `RosterReader` collects short labels
 /// and their positions and throws the prose away, so what is held is a list of
@@ -711,9 +535,8 @@ struct IntegrationSettings: Codable, Equatable {
 /// The pill.
 ///
 /// It used to carry a `style` and an `enabled` the user picked. It no longer
-/// does: the visualiser is how you tell dictation from squawk at a glance, so
-/// it belongs to the mode rather than to taste, and knowing the mic is hot is
-/// not optional. Both decode to nothing and are dropped on the next write.
+/// does: knowing the mic is hot is not optional. Both decode to nothing and
+/// are dropped on the next write.
 /// `--no-overlay` remains for the one run where the pill is in the way.
 struct OverlaySettings: Codable, Equatable {
     /// Meter sensitivity. 1.0 is the default; higher lowers the noise floor so

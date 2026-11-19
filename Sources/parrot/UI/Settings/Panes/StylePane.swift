@@ -5,12 +5,12 @@ import SwiftUI
 /// The pane is a tab bar of categories, and everything under it belongs to the
 /// selected one. Three things it has to get right:
 ///
-/// **The category is the unit.** Tone, length and notes all live inside a tab.
+/// **The category is the unit.** Tone and notes both live inside a tab.
 /// A single global tone with per-app notes underneath was the old shape, and it
 /// asked a paragraph of prose to carry a difference — Mail formal, Slack
 /// lowercase — that is two clicks when the tone is per-category.
 ///
-/// **Show the output, not the adjective.** Tone and length are picked by reading
+/// **Show the output, not the adjective.** Tone is picked by reading
 /// the same message written three ways, side by side. The samples are static
 /// strings — a model call per card would be slower, cost money, and give a
 /// different answer every time the pane opened, which is the opposite of what a
@@ -57,7 +57,6 @@ struct StylePane: View {
                 Group {
                     appsCard(category)
                     toneCard(category)
-                    lengthCard(category)
                     notesCard(category)
                 }
                 .id(category.id)
@@ -98,8 +97,7 @@ struct StylePane: View {
             // defaults: someone who set every tab to casual means the next one
             // too, and a new tab that silently reverts to the default tone is a
             // change they never asked for and won't notice until it writes.
-            tone: store.settings.style.fallback.tone,
-            length: store.settings.style.fallback.length
+            tone: store.settings.style.fallback.tone
         )
         // Before the catch-all, which has to stay last — it is the tab that
         // answers for everything the others didn't claim.
@@ -252,7 +250,7 @@ struct StylePane: View {
                 Text(
                     category.isFallback
                         ? "Every app no other category claims — including ones you've never opened."
-                        : "Everything below is how parrot writes when you dictate or squawk here."
+                        : "Everything below is how parrot writes when you dictate here."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -319,34 +317,6 @@ struct StylePane: View {
         }
     }
 
-    // MARK: - Length
-
-    private func lengthCard(_ category: StyleCategory) -> some View {
-        let bound = binding(category)
-
-        return SettingsSection(
-            header: "Writing length",
-            footer: "Squawk only, and only when you haven't said. \"Reply yes\" is one word "
-                + "long whatever this says."
-        ) {
-            // Side by side, like the tones above: same kind of choice, and
-            // stacked rows read as a list you work down rather than three
-            // options you compare.
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(Length.allCases) { length in
-                    SampleCard(
-                        title: length.displayName,
-                        blurb: length.blurb,
-                        sample: length.sample,
-                        selected: category.length == length
-                    ) {
-                        bound.wrappedValue.length = length
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Notes
 
     private func notesCard(_ category: StyleCategory) -> some View {
@@ -371,9 +341,8 @@ struct StylePane: View {
 
 /// A pickable option that shows its own output.
 ///
-/// One shape for tone and for length, because they are the same choice made
-/// about different things — and three of them in a row is how each is picked:
-/// by reading the samples against each other rather than the adjectives.
+/// Three of them in a row is how a tone is picked: by reading the samples
+/// against each other rather than the adjectives.
 ///
 /// Selection is *one* signal — the accent ring. It used to be three at once
 /// (ring, tinted fill, checkmark badge), which is two more than a picked card

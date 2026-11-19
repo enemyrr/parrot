@@ -175,28 +175,10 @@ struct HomePane: View {
         return model.displayName + (model.isLocal ? " · on this Mac" : " · sends audio to OpenAI")
     }
 
-    /// What the key does when you let go, then whatever else is bound.
-    /// Names rather than keycap glyphs: "⌃ squawks" is a rebus, and this line
-    /// is a sentence.
-    ///
-    /// The release sentence leads whatever else is on, rather than being the
-    /// fallback for nothing being on. As a fallback, binding latch or squawk
-    /// *replaced* the one fact every user needs, and left the headline sitting
-    /// on a four-word stub — the better configured the setup, the less the page
-    /// said.
+    /// What the key does when you let go, then the hands-free hint when it's on.
     private var heroSubline: String {
         let release = "Release, and the words land wherever your cursor is."
-        var extras: [String] = []
-        let squawk = store.settings.squawk
-        if squawk.enabled, squawk.isUsable(alongside: store.settings.hotkey) {
-            extras.append("hold \(squawk.hotkey.displayName) to squawk")
-        }
-        if store.settings.latch.enabled {
-            extras.append("double-tap to latch")
-        }
-        guard !extras.isEmpty else { return release }
-        let line = extras.joined(separator: " · ")
-        return "\(release) " + line.prefix(1).capitalized + line.dropFirst() + "."
+        return store.settings.latch.enabled ? "\(release) Double-tap to latch." : release
     }
 
     private var languageSummary: String {
@@ -310,7 +292,7 @@ struct HomePane: View {
             return "Start parrot to preview against live audio."
         }
         return previewing
-            ? "Talk — the pill is live at the bottom of the screen."
+            ? "Talk — the pill is live near the top of the screen."
             : "Puts the real pill on screen and feeds it your microphone."
     }
 

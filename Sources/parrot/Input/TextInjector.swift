@@ -83,8 +83,8 @@ enum TextInjector {
     private static func postCommandV() {
         guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
         // Suppress the local keyboard state so a modifier the user is still
-        // holding — the squawk key itself, in the moment after a hands-free
-        // stop — doesn't turn ⌘V into ⌃⌘V.
+        // holding — the hotkey itself, in the moment after a hands-free stop —
+        // doesn't turn ⌘V into ⌃⌘V.
         source.setLocalEventsFilterDuringSuppressionState(
             [.permitLocalMouseEvents, .permitSystemDefinedEvents],
             state: .eventSuppressionStateSuppressionInterval

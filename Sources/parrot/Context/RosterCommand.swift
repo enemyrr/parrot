@@ -4,7 +4,6 @@ import Foundation
 
 /// `parrot roster` — prints the names an integration would find in an app.
 ///
-/// The counterpart to `parrot context`, and it exists for a sharper reason.
 /// Every classifier in `AppIntegration` is a guess about how one app lays its
 /// window out, and an app is free to change that in any release. This is how a
 /// guess gets checked, and how the next one gets written: run it, look at what
@@ -52,7 +51,7 @@ struct RosterCommand: ParsableCommand {
         let target: AppTarget
         if let app {
             guard let named = MainActor.assumeIsolated({ AppTarget.named(app) }) else {
-                print("No running app matches '\(app)'. Try `parrot context --list`.")
+                print("No running app matches '\(app)'.")
                 throw ExitCode(1)
             }
             target = named
