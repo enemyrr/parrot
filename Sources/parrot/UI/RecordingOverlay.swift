@@ -102,8 +102,8 @@ final class RecordingOverlay {
             model.reset()
         }
         model.isRetired = false
-        model.startTicking()
         guard let window else { return }
+        model.startTicking(on: window.contentView)
         // Position on every show, not just on appear. A pill re-shown inside
         // the previous hide's grace period kept its old frame — after a screen
         // or Space change, that could be a frame nowhere near where the user
@@ -209,20 +209,18 @@ final class RecordingOverlay {
 
 /// Observable state for the SwiftUI pill.
 ///
-/// The visuals run off a fixed-rate tick rather than the audio callback: taps
+/// The visuals run off a display-synced tick rather than the audio callback: taps
 /// arrive every ~85ms (4096 frames), which is both too slow and too jittery to
 /// animate against. `pushLevel` only parks the newest reading and
-/// `pushSlices` queues bars; the tick smooths the one and scrolls the other.
+/// `pushSlices` queues bars; the tick eases both.
 @MainActor
 final class OverlayModel: ObservableObject {
     /// Columns in onboarding's scrolling `MicMeter`, ~1s of speech at
     /// `columnsPerSecond`.
     static let columns = 14
-    private static let tickRate: Double = 60
     private static let columnsPerSecond: Double = 15
-    private static let ticksPerColumn = Int(tickRate / columnsPerSecond)
-    /// The waveform's visible bars, plus one scrolling in on the right.
-    static let barCount = 97
+    /// The waveform's bars. They stay put; the levels move through them.
+    static let barCount = 96
     /// Room tone varies hugely by mic and room — a measured MacBook mic in a
     /// quiet room still sits near -42 dBFS, well above any fixed floor worth
     /// picking. So the floor tracks the room instead of being guessed, and the
@@ -275,13 +273,12 @@ final class OverlayModel: ObservableObject {
     /// Oldest sample first, for `MicMeter`. The pill draws from `level`.
     @Published private(set) var history: [Float] = Array(repeating: 0, count: columns)
     @Published private(set) var level: Float = 0
-    /// One normalised level per audio slice, oldest first. Newest is drawn
-    /// rightmost, so speech travels right to left.
-    @Published private(set) var bars: [Float] = Array(repeating: 0, count: barCount)
-    /// How many bars the newest have still to scroll in by. Slices arrive in
-    /// bursts per tap; working this off at the slice rate turns the bursts
-    /// into a steady scroll.
-    @Published private(set) var scroll: Double = 0
+    /// One normalised level per audio slice, oldest first. Newest is rightmost,
+    /// so speech travels right to left.
+    private var bars: [Float] = Array(repeating: 0, count: barCount)
+    /// What each bar draws: `bars`, eased every frame. The bars never move
+    /// sideways. Sliding thin bars across the screen strobes at any frame rate.
+    @Published private(set) var shown: [Float] = Array(repeating: 0, count: barCount)
     /// How far the waveform has eased from live speech into the transcribing
     /// blobs, 0…1.
     @Published private(set) var busy: Float = 0
@@ -298,7 +295,13 @@ final class OverlayModel: ObservableObject {
 
     private var raw: Float = 0
     private var timer: Timer?
-    private var tickCount = 0
+    private var displayLink: CADisplayLink?
+    private var lastTick: CFTimeInterval?
+    private var columnClock: Double = 0
+    /// Slices waiting to enter. A tap delivers several at once; releasing them
+    /// one per `sliceSeconds` keeps the waveform from advancing in jumps.
+    private var pending: [Float] = []
+    private var sliceClock: Double = 0
 
     func pushLevel(_ rms: Float) {
         // dBFS against a floor that follows the room. The old
@@ -331,11 +334,7 @@ final class OverlayModel: ObservableObject {
     /// leaves the room floor to the per-buffer level.
     func pushSlices(_ slices: [Float]) {
         guard lastVisible.isLive else { return }
-        for rms in slices {
-            bars.removeFirst()
-            bars.append(normalise(20 * log10(max(rms, 1e-7))))
-        }
-        scroll += Double(slices.count)
+        pending += slices.map { normalise(20 * log10(max($0, 1e-7))) }
     }
 
     private func normalise(_ db: Float) -> Float {
@@ -359,55 +358,98 @@ final class OverlayModel: ObservableObject {
         raw = 0
         level = 0
         busy = 0
-        scroll = 0
         bars = Array(repeating: 0, count: Self.barCount)
-        tickCount = 0
+        shown = bars
+        columnClock = 0
+        pending = []
+        sliceClock = 0
         history = Array(repeating: 0, count: Self.columns)
     }
 
     /// Only runs while the pill is on screen — this is a background daemon.
-    func startTicking() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1 / Self.tickRate, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
+    /// With a view, ticks follow that display's refresh (120Hz on ProMotion);
+    /// without one, a 60Hz timer.
+    func startTicking(on view: NSView? = nil) {
+        guard timer == nil, displayLink == nil else { return }
+        lastTick = nil
         // .common so the meter keeps moving while a menu is tracking.
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        if let view {
+            let link = view.displayLink(target: DisplayTarget { [weak self] in self?.frame() },
+                                        selector: #selector(DisplayTarget.fire))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.frame() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
     }
 
     func stopTicking() {
         timer?.invalidate()
         timer = nil
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    private func frame() {
+        let now = CACurrentMediaTime()
+        defer { lastTick = now }
+        tick(dt: min(0.1, now - (lastTick ?? now - 1 / 60)))
     }
 
     /// Internal rather than private so the meter can be driven deterministically
     /// off-clock when checking its response across different room noise levels.
-    func tick() {
+    func tick(dt: Double = 1 / 60) {
         // Transcribing ignores the mic, so the level falls away while the
         // blobs ease in.
         let transcribing = lastVisible == .transcribing
         let input = transcribing ? 0 : raw
         // Fast attack, slow release — a level meter should snap to a transient
         // and fall away gently, not ease symmetrically in both directions.
-        // Coefficients are per-tick at 60Hz.
-        let coeff: Float = input > level ? 0.2 : 0.05
-        var next = level + (input - level) * coeff
+        var next = level + (input - level) * Self.ease(input > level ? 0.2 : 0.05, dt)
         if next < Self.gate && input < Self.gate { next = 0 }
         level = next
-        busy += ((transcribing ? 1 : 0) - busy) * 0.08
 
-        let dt = 1 / Self.tickRate
-        clock += dt
-        // Scroll at the slice rate, faster when a backlog builds so the
-        // waveform never lags the voice by more than a tap or so.
-        let rate = 1 / AudioCapture.sliceSeconds * (1 + max(0, scroll - 5) * 0.25)
-        scroll = max(0, scroll - rate * dt)
+        let target: Float = transcribing ? 1 : 0
+        if abs(target - busy) > 0.001 { busy += (target - busy) * Self.ease(0.08, dt) }
+        if busy > 0.001 { clock += dt }
 
-        tickCount += 1
-        guard tickCount % Self.ticksPerColumn == 0 else { return }
+        // Release queued slices at the rate they were recorded, faster when a
+        // backlog builds so the waveform never lags the voice by much.
+        sliceClock += dt * (pending.count > 6 ? 2 : 1)
+        while sliceClock >= AudioCapture.sliceSeconds {
+            sliceClock -= AudioCapture.sliceSeconds
+            guard !pending.isEmpty else { sliceClock = 0; break }
+            bars.removeFirst()
+            bars.append(pending.removeFirst())
+        }
+
+        // Quick to rise, slower to fall, like the level. Skipped once settled so
+        // a silent pill stops redrawing.
+        var eased = shown
+        var moving = false
+        for i in eased.indices {
+            let delta = bars[i] - eased[i]
+            guard abs(delta) > 0.002 else { eased[i] = bars[i]; continue }
+            eased[i] += delta * Self.ease(delta > 0 ? 0.5 : 0.2, dt)
+            moving = true
+        }
+        if moving || eased != shown { shown = eased }
+
+        columnClock += dt
+        guard columnClock >= 1 / Self.columnsPerSecond else { return }
+        columnClock -= 1 / Self.columnsPerSecond
         history.removeFirst()
         history.append(level)
+    }
+
+    /// Converts a per-frame coefficient tuned at 60Hz to one for `dt`, so the
+    /// motion is the same at 60 and 120Hz.
+    private static func ease(_ coefficient: Float, _ dt: Double) -> Float {
+        1 - pow(1 - coefficient, Float(dt * 60))
     }
 }
 
@@ -562,13 +604,13 @@ private struct Palette {
     }
 }
 
-/// Mirrored bars, one per audio slice, scrolling right to left and tapered to
+/// Mirrored bars, one per audio slice, fixed in place and tapered to
 /// dots at both ends. While transcribing they ease into a few breathing blobs.
 private struct Waveform: View {
     @ObservedObject var model: OverlayModel
     let ink: Color
 
-    private static let slots = OverlayModel.barCount - 1
+    private static let slots = OverlayModel.barCount
     private static let barWidth: CGFloat = 2
     private static let pitch: CGFloat = 4
     private static let maxHeight: CGFloat = 40
@@ -578,32 +620,28 @@ private struct Waveform: View {
     ]
 
     var body: some View {
-        let bars = model.bars
-        let scroll = model.scroll
+        let bars = model.shown
         let busy = Double(model.busy)
         let clock = model.clock
         Canvas { context, size in
             for i in bars.indices {
-                // The newest bar rests in the last slot and enters from the right.
-                let slot = Double(i - 1) + scroll
-                guard slot >= 0, slot <= Double(Self.slots - 1) else { continue }
-                let x = slot / Double(Self.slots - 1)
+                let x = Double(i) / Double(Self.slots - 1)
                 // Light smoothing between neighbours, so syllables read as bumps.
                 let left = bars[max(0, i - 1)], right = bars[min(bars.count - 1, i + 1)]
                 let value = Double(0.6 * bars[i] + 0.2 * (left + right))
                 let live = pow(value, 0.75)
                 let fill = Self.taper(x) * (live * (1 - busy) + Self.blobs(x, clock) * busy)
                 let height = Self.barWidth + (Self.maxHeight - Self.barWidth) * fill
-                // Loud bars draw darker and a touch bolder.
-                let width = Self.barWidth + 0.6 * fill
+                // Loud bars draw darker. Width stays fixed and on whole points;
+                // a fractional edge shimmers as it changes.
                 let rect = CGRect(
-                    x: CGFloat(slot) * Self.pitch + (Self.barWidth - width) / 2,
+                    x: CGFloat(i) * Self.pitch,
                     y: (size.height - height) / 2,
-                    width: width,
+                    width: Self.barWidth,
                     height: height
                 )
                 context.fill(
-                    Path(roundedRect: rect, cornerRadius: width / 2),
+                    Path(roundedRect: rect, cornerRadius: Self.barWidth / 2),
                     with: .color(ink.opacity(0.35 + 0.65 * pow(fill, 0.7)))
                 )
             }
@@ -635,4 +673,11 @@ private struct Waveform: View {
 /// Lets the first click on the non-key panel reach the strip's buttons.
 private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// `NSView.displayLink` wants an Objective-C target and selector.
+private final class DisplayTarget: NSObject {
+    private let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    @objc func fire() { MainActor.assumeIsolated { action() } }
 }
