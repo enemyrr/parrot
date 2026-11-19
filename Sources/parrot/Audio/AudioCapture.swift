@@ -52,9 +52,10 @@ final class AudioCapture {
     /// Called for every audio buffer with the buffer's RMS level (0…~1).
     /// Invoked on an arbitrary thread; hop to main if you touch UI.
     var onLevel: ((Float) -> Void)?
-    /// Called with the RMS of each consecutive `sliceSeconds` of audio, for the
-    /// overlay's waveform. Same thread rules as `onLevel`.
-    var onSlices: (([Float]) -> Void)?
+    /// Called with each consecutive `sliceSeconds` of audio, for the overlay's
+    /// waveform. Same thread rules as `onLevel`.
+    var onSlices: (([AudioSlice]) -> Void)?
+    private let spectrum = Spectrum(sampleRate: targetSampleRate)
     /// Samples short of a full slice, carried into the next buffer so every
     /// slice covers the same length of time.
     private var sliceCarry: [Float] = []
@@ -113,6 +114,7 @@ final class AudioCapture {
         isLive = false
         lock.unlock()
         sliceCarry.removeAll()
+        spectrum.reset()
 
         // Try the chosen microphone, then every other one, rather than giving
         // up on the first refusal.
@@ -326,10 +328,14 @@ final class AudioCapture {
         onLevel?(level)
         if let onSlices {
             sliceCarry.append(contentsOf: chunk)
-            var slices: [Float] = []
+            var slices: [AudioSlice] = []
             var start = 0
             while sliceCarry.count - start >= Self.sliceLength {
-                slices.append(sliceCarry[start..<start + Self.sliceLength].withUnsafeBufferPointer { rms($0) })
+                let slice = sliceCarry[start..<start + Self.sliceLength]
+                slices.append(AudioSlice(
+                    rms: slice.withUnsafeBufferPointer { rms($0) },
+                    bands: spectrum.bands(after: slice)
+                ))
                 start += Self.sliceLength
             }
             sliceCarry.removeFirst(start)

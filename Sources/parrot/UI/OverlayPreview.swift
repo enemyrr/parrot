@@ -111,17 +111,31 @@ struct OverlayPreview: ParsableCommand {
         let tap = 0.085
         let timer = Timer(timeInterval: tap, repeats: true) { _ in
             demoElapsed += tap
-            var slices: [Float] = []
+            var slices: [AudioSlice] = []
             while demoSliced + AudioCapture.sliceSeconds <= demoElapsed {
-                slices.append(Float(pow(10, demoDb(at: demoSliced) / 20)))
+                slices.append(AudioSlice(
+                    rms: Float(pow(10, demoDb(at: demoSliced) / 20)),
+                    bands: demoBands(at: demoSliced)
+                ))
                 demoSliced += AudioCapture.sliceSeconds
             }
-            let power = slices.reduce(0) { $0 + $1 * $1 } / Float(max(1, slices.count))
+            let power = slices.reduce(0) { $0 + $1.rms * $1.rms } / Float(max(1, slices.count))
             overlay.pushLevel(sqrt(power))
             overlay.pushSlices(slices)
         }
         RunLoop.main.add(timer, forMode: .common)
         demoTimer = timer
+    }
+
+    /// Three drifting formant peaks over a noise floor, in dB per band.
+    private static func demoBands(at t: Double) -> [Float] {
+        let formants = [
+            8 + 5 * sin(t * 2.3), 22 + 7 * sin(t * 1.4 + 1), 36 + 4 * sin(t * 3.1 + 2),
+        ]
+        return (0..<Spectrum.bandCount).map { band in
+            let peak = formants.map { exp(-pow((Double(band) - $0) / 3, 2)) }.max() ?? 0
+            return Float(-40 + 30 * peak + Double.random(in: -3...3))
+        }
     }
 
     /// Speech-shaped level in dBFS: 3s phrases of 0.6s words, three syllables

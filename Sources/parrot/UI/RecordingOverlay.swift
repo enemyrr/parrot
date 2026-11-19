@@ -152,9 +152,9 @@ final class RecordingOverlay {
         }
     }
 
-    /// Push the RMS of each `AudioCapture.sliceSeconds` of audio, oldest
-    /// first. Safe to call from any thread.
-    nonisolated func pushSlices(_ slices: [Float]) {
+    /// Push each `AudioCapture.sliceSeconds` of audio, oldest first. Safe to
+    /// call from any thread.
+    nonisolated func pushSlices(_ slices: [AudioSlice]) {
         Task { @MainActor in
             self.model.pushSlices(slices)
         }
@@ -273,11 +273,10 @@ final class OverlayModel: ObservableObject {
     /// Oldest sample first, for `MicMeter`. The pill draws from `level`.
     @Published private(set) var history: [Float] = Array(repeating: 0, count: columns)
     @Published private(set) var level: Float = 0
-    /// One normalised level per audio slice, oldest first. Newest is rightmost,
-    /// so speech travels right to left.
+    /// The newest slice's spectrum across the bars, scaled by its loudness.
     private var bars: [Float] = Array(repeating: 0, count: barCount)
     /// What each bar draws: `bars`, eased every frame. The bars never move
-    /// sideways. Sliding thin bars across the screen strobes at any frame rate.
+    /// sideways; the voice moves through them.
     @Published private(set) var shown: [Float] = Array(repeating: 0, count: barCount)
     /// How far the waveform has eased from live speech into the transcribing
     /// blobs, 0…1.
@@ -298,9 +297,9 @@ final class OverlayModel: ObservableObject {
     private var displayLink: CADisplayLink?
     private var lastTick: CFTimeInterval?
     private var columnClock: Double = 0
-    /// Slices waiting to enter. A tap delivers several at once; releasing them
-    /// one per `sliceSeconds` keeps the waveform from advancing in jumps.
-    private var pending: [Float] = []
+    /// Slices waiting to be drawn. A tap delivers several at once; releasing
+    /// them one per `sliceSeconds` keeps the waveform from changing in jumps.
+    private var pending: [[Float]] = []
     private var sliceClock: Double = 0
 
     func pushLevel(_ rms: Float) {
@@ -330,11 +329,23 @@ final class OverlayModel: ObservableObject {
         raw = normalise(db)
     }
 
-    /// Maps each slice through the same gate and curve as `pushLevel`, but
-    /// leaves the room floor to the per-buffer level.
-    func pushSlices(_ slices: [Float]) {
+    /// Maps each slice's loudness through the same gate and curve as
+    /// `pushLevel`, and its spectrum to a shape across the bars.
+    func pushSlices(_ slices: [AudioSlice]) {
         guard lastVisible.isLive else { return }
-        pending += slices.map { normalise(20 * log10(max($0, 1e-7))) }
+        pending += slices.map { slice in
+            let level = normalise(20 * log10(max(slice.rms, 1e-7)))
+            guard level > 0, let peak = slice.bands.max() else { return Array(repeating: 0, count: Self.barCount) }
+            // The loudest band reaches the slice's level; bands 30 dB under it
+            // fall flat.
+            let shape = slice.bands.map { pow(min(1, max(0, ($0 - peak + 30) / 30)), 1.5) }
+            return (0..<Self.barCount).map { i in
+                let position = Float(i) / Float(Self.barCount - 1) * Float(shape.count - 1)
+                let low = Int(position), high = min(low + 1, shape.count - 1)
+                let t = position - Float(low)
+                return level * (shape[low] * (1 - t) + shape[high] * t)
+            }
+        }
     }
 
     private func normalise(_ db: Float) -> Float {
@@ -423,8 +434,7 @@ final class OverlayModel: ObservableObject {
         while sliceClock >= AudioCapture.sliceSeconds {
             sliceClock -= AudioCapture.sliceSeconds
             guard !pending.isEmpty else { sliceClock = 0; break }
-            bars.removeFirst()
-            bars.append(pending.removeFirst())
+            bars = pending.removeFirst()
         }
 
         // Quick to rise, slower to fall, like the level. Skipped once settled so
