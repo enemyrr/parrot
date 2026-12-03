@@ -93,6 +93,16 @@ final class RecordingOverlay {
         (model.lastDb, model.noiseFloorDb, model.floorDb, model.level)
     }
 
+    /// One line for the log after a recording: where the meter thinks the
+    /// room is, where it gated, and how loud the loudest moment was. What a
+    /// "too sensitive" or "too dead" report needs to be tuned from.
+    var meterSummary: String {
+        String(
+            format: "meter: room %.1f dB · gate %.1f dB · peak %.1f dB",
+            model.noiseFloorDb, model.floorDb, model.peakDb
+        )
+    }
+
     func show(_ state: State) {
         ensureWindow()
         generation += 1
@@ -316,6 +326,7 @@ final class OverlayModel: ObservableObject {
         // Deliberately survives `reset()`: it's a property of the room, not of
         // one utterance, and push-to-talk clips are too short to re-learn it.
         lastDb = db
+        peakDb = max(peakDb, db)
         if db < noiseFloorDb {
             noiseFloorDb += (db - noiseFloorDb) * 0.25
         } else if db < noiseFloorDb + Self.roomBandDb {
@@ -362,11 +373,14 @@ final class OverlayModel: ObservableObject {
 
     /// Live meter internals, for `overlay-preview --debug-levels`.
     private(set) var lastDb: Float = -120
+    /// Loudest reading since the last reset.
+    private(set) var peakDb: Float = -120
     private(set) var noiseFloorDb: Float = initialFloorDb
     private(set) var floorDb: Float = initialFloorDb
 
     func reset() {
         raw = 0
+        peakDb = -120
         level = 0
         busy = 0
         bars = Array(repeating: 0, count: Self.barCount)

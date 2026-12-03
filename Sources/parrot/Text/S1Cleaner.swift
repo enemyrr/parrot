@@ -1,5 +1,6 @@
 import Foundation
 import HuggingFace
+import MLX
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
@@ -200,6 +201,16 @@ actor S1Runtime {
         """
 
     private var loaded: (variant: S1Variant, container: ModelContainer)?
+    /// Whether the loaded weights have run one generation yet. See `prime`.
+    private var primed = false
+
+    /// What MLX may keep in its buffer cache between generations.
+    ///
+    /// Unbounded by default, and a daemon that cleans one sentence at a time
+    /// gains nothing from it: the cache grew to hold every intermediate of the
+    /// longest dictation so far and kept it for the life of the process. A
+    /// few dozen megabytes still covers a sentence's worth of reuse.
+    private static let cacheLimit = 48 * 1024 * 1024
     /// Deduplicates concurrent loads. Two dictations in the first second of the
     /// daemon's life must not each start a download, and the daemon's own
     /// background warm-up must not race the settings window's Download button.
@@ -215,7 +226,31 @@ actor S1Runtime {
         _ variant: S1Variant,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
-        _ = try await container(for: variant, progress: progress)
+        let container = try await container(for: variant, progress: progress)
+        await prime(container)
+    }
+
+    /// Runs one throwaway generation so the first real dictation doesn't pay
+    /// for it.
+    ///
+    /// Loading only maps the weights. The Metal kernels are built the first
+    /// time each one runs, and with the default three-second cleanup budget
+    /// that first run regularly lost the race: the first dictation after
+    /// launch waited the full timeout and then got the raw transcript anyway.
+    private func prime(_ container: ModelContainer) async {
+        guard !primed else { return }
+        primed = true
+        let started = Date()
+        _ = try? await generate(
+            "so um this is a quick test of the microphone",
+            control: "[Styling: casual] [Structure: prose] [Context: general]",
+            container: container,
+            maxTokens: 12
+        )
+        MLX.Memory.clearCache()
+        FileHandle.standardError.write(Data(
+            String(format: "s1-mini primed in %.2fs\n", Date().timeIntervalSince(started)).utf8
+        ))
     }
 
     /// Whether the weights are loaded and a dictation would not wait on them.
@@ -225,13 +260,23 @@ actor S1Runtime {
 
     func normalize(_ text: String, control: String, variant: S1Variant) async throws -> String {
         let container = try await container(for: variant, progress: nil)
+        await prime(container)
+        return try await generate(text, control: control, container: container, maxTokens: Self.maxTokens(for: text))
+    }
+
+    private func generate(
+        _ text: String,
+        control: String,
+        container: ModelContainer,
+        maxTokens: Int
+    ) async throws -> String {
         let session = ChatSession(
             container,
             instructions: Self.systemPrompt,
             // Greedy. The model card is explicit that this is a deterministic
             // transformation, and two identical dictations must clean alike.
             generateParameters: GenerateParameters(
-                maxTokens: Self.maxTokens(for: text),
+                maxTokens: maxTokens,
                 temperature: 0
             ),
             // Qwen3's template emits an empty `<think></think>` block for this,
@@ -263,6 +308,8 @@ actor S1Runtime {
         // A different variant means the old weights are dead. Drop them before
         // the new ones land rather than holding both.
         loaded = nil
+        primed = false
+        MLX.Memory.cacheLimit = Self.cacheLimit
         let task = Task { () throws -> ModelContainer in
             try await #huggingFaceLoadModelContainer(
                 configuration: ModelConfiguration(id: variant.id)

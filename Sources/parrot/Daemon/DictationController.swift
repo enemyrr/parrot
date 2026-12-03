@@ -170,6 +170,9 @@ final class DictationController {
             Task { @MainActor in self?.micWentLive(after: latency) }
         }
 
+        // Ahead of the first press, so it only has to start the hardware.
+        capture.prewarm()
+
         rebuildOverlay()
         rebuildStores(prune: true)
         rebuildCleaner()
@@ -211,6 +214,9 @@ final class DictationController {
         }
         if new.audio != old.audio {
             capture.preferredDeviceUID = new.audio.inputDeviceUID
+            if new.audio.inputDeviceUID != old.audio.inputDeviceUID, !isRecording, !isPreviewing {
+                capture.prewarm()
+            }
             // Switching it off while a hands-free recording is running has to
             // give the audio back now rather than at the end of the sentence.
             if !new.audio.muteWhileDictating {
@@ -623,6 +629,7 @@ final class DictationController {
         micWatchdog?.cancel()
         micWatchdog = nil
         let samples = capture.stop()
+        if let overlay { FileHandle.standardError.write(Data("\(overlay.meterSummary)\n".utf8)) }
         // With the mic, not with the text: transcription and cleanup can take
         // seconds, and there is no reason for the Mac to stay silent through
         // them once nothing is listening.
@@ -656,6 +663,24 @@ final class DictationController {
 
         guard !samples.isEmpty, let transcriber else {
             overlay?.showNotice(samples.isEmpty ? "Nothing recorded" : "Model not ready")
+            menuBar?.setState(.idle)
+            return
+        }
+
+        // A tap, or a hold with nobody talking: the decoder would "hear" a
+        // filler in the room tone and type it. Nothing to say, so say nothing
+        // — no notice either, since a tap that does nothing is what a tap
+        // should do.
+        let gate = SpeechGate.evaluate(samples)
+        guard gate.hasSpeech else {
+            FileHandle.standardError.write(Data(String(
+                format: "  no speech (peak %.1f dB · room %.1f dB · %d voiced frames) — skipped\n",
+                gate.peakDb, gate.floorDb, gate.voicedFrames
+            ).utf8))
+            rosterTask?.cancel()
+            rosterTask = nil
+            rosterPID = nil
+            overlay?.hide()
             menuBar?.setState(.idle)
             return
         }
@@ -724,7 +749,10 @@ final class DictationController {
             }
             await MainActor.run { [weak self] in
                 if let text, !text.isEmpty {
-                    TextInjector.inject(text)
+                    // Types a sentence, pastes a page: a long hands-free
+                    // transcript typed 20 characters per event took visibly
+                    // long and dropped characters in Electron apps.
+                    TextInjector.put(text)
                 }
                 // Cleanup can take seconds, and the next recording — or an
                 // overlay preview — may already have started. Clearing the pill

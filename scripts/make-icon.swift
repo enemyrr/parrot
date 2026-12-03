@@ -1,30 +1,65 @@
 #!/usr/bin/env swift
 //
-// Renders the app icon: the recording window's mirrored waveform on a light
-// tile, so the icon looks like what you see while dictating.
+// Renders the app icon: one green mark on a cream tile — a reverse C that
+// reads as a parrot's head and hooked beak, with a single cream dot for the
+// eye. Kept deliberately simple: one shape, one dot, a soft gradient on each.
+// The menu bar glyph (`Sources/parrot/UI/ParrotGlyph.swift`) is the same
+// shape in one colour; change one, change both.
 //
-// Usage: swift scripts/make-icon.swift <output.icns>
+// Usage: swift scripts/make-icon.swift <output.icns> [preview.png]
 
 import AppKit
 import Foundation
 
-guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: make-icon.swift <output.icns>\n".utf8))
+let arguments = CommandLine.arguments
+guard arguments.count == 2 || arguments.count == 3 else {
+    FileHandle.standardError.write(Data("usage: make-icon.swift <output.icns> [preview.png]\n".utf8))
     exit(64)
 }
-let outputURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let outputURL = URL(fileURLWithPath: arguments[1])
+let previewURL = arguments.count == 3 ? URL(fileURLWithPath: arguments[2]) : nil
 
-/// Bar heights as a fraction of the tile: two soft bumps, the first louder,
-/// tapering to dots at the ends like the overlay's waveform.
-let bars: [CGFloat] = (0..<11).map { i in
-    let x = CGFloat(i) / 10
-    let bump = { (center: CGFloat, width: CGFloat, height: CGFloat) in
-        height * exp(-pow((x - center) / width, 2))
-    }
-    return max(0.035, bump(0.36, 0.17, 0.52) + bump(0.76, 0.12, 0.30))
+func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+    CGColor(
+        srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
+        green: CGFloat((hex >> 8) & 0xff) / 255,
+        blue: CGFloat(hex & 0xff) / 255,
+        alpha: alpha
+    )
 }
 
-/// Draw one square icon at `size` points.
+let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
+func linear(_ ctx: CGContext, _ colors: [CGColor], from: CGPoint, to: CGPoint) {
+    let gradient = CGGradient(colorsSpace: sRGB, colors: colors as CFArray, locations: nil)!
+    ctx.drawLinearGradient(gradient, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+}
+
+/// The mark, in a unit square with the origin bottom-left, mapped into `r`.
+struct Mark {
+    let r: CGRect
+
+    func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: r.minX + x * r.width, y: r.minY + y * r.height)
+    }
+
+    var shape: CGPath {
+        let path = CGMutablePath()
+        path.move(to: p(0.12, 0.78))
+        path.addCurve(to: p(0.92, 0.46), control1: p(0.42, 1.02), control2: p(0.92, 0.88))
+        path.addCurve(to: p(0.70, 0.06), control1: p(0.92, 0.26), control2: p(0.82, 0.12))
+        path.addCurve(to: p(0.62, 0.30), control1: p(0.70, 0.16), control2: p(0.66, 0.24))
+        path.addCurve(to: p(0.12, 0.40), control1: p(0.50, 0.46), control2: p(0.30, 0.48))
+        path.addCurve(to: p(0.12, 0.78), control1: p(0.02, 0.52), control2: p(0.02, 0.66))
+        path.closeSubpath()
+        return path
+    }
+
+    var eye: CGPoint { p(0.353, 0.698) }
+    var eyeRadius: CGFloat { r.width * 0.06 }
+}
+
+/// Draw one square icon at `size` pixels.
 func renderIcon(size: CGFloat) -> NSBitmapImageRep? {
     guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
@@ -38,35 +73,62 @@ func renderIcon(size: CGFloat) -> NSBitmapImageRep? {
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     defer { NSGraphicsContext.restoreGraphicsState() }
+    let ctx = NSGraphicsContext.current!.cgContext
+    let detailed = size >= 64
+    let px = size / 1024
 
     // macOS icons sit in a rounded square inset from the canvas edge, with a
     // corner radius of ~22.37% of the tile — matching Big Sur's grid.
     let inset = size * 0.085
-    let tile = NSRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
+    let tile = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
     let radius = tile.width * 0.2237
-    let tilePath = NSBezierPath(roundedRect: tile, xRadius: radius, yRadius: radius)
+    let tilePath = CGPath(roundedRect: tile, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-    NSGradient(
-        starting: NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1),
-        ending: NSColor(srgbRed: 0.89, green: 0.89, blue: 0.90, alpha: 1)
-    )?.draw(in: tilePath, angle: -90)
-    NSColor(white: 0, alpha: 0.08).setStroke()
-    tilePath.lineWidth = max(1, size / 512)
-    tilePath.stroke()
-
-    // Thicker than the overlay's bars so the shape survives at 16px.
-    let span = tile.width * 0.66
-    let pitch = span / CGFloat(bars.count - 1)
-    let barWidth = pitch * 0.52
-    for (i, height) in bars.enumerated() {
-        let h = max(barWidth, tile.height * height)
-        let x = tile.midX - span / 2 + CGFloat(i) * pitch - barWidth / 2
-        let rect = NSRect(x: x, y: tile.midY - h / 2, width: barWidth, height: h)
-        // Louder bars darker, as in the overlay.
-        let level = min(1, height / 0.5)
-        NSColor(white: 0.62 - 0.6 * level, alpha: 1).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
+    // The tile's own shadow, as the Dock draws for the system's icons.
+    if detailed {
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -10 * px), blur: 24 * px, color: color(0x000000, 0.28))
+        ctx.addPath(tilePath)
+        ctx.setFillColor(color(0xf3ecdc))
+        ctx.fillPath()
+        ctx.restoreGState()
     }
+
+    ctx.saveGState()
+    ctx.addPath(tilePath)
+    ctx.clip()
+
+    // Warm paper, lit softly from above.
+    linear(ctx, [color(0xfbf7ee), color(0xefe7d6)], from: CGPoint(x: 0, y: tile.maxY), to: CGPoint(x: 0, y: tile.minY))
+
+    let mark = Mark(r: tile.insetBy(dx: tile.width * 0.21, dy: tile.height * 0.21))
+
+    if detailed {
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -8 * px), blur: 18 * px, color: color(0x2a2414, 0.22))
+        ctx.addPath(mark.shape)
+        ctx.setFillColor(color(0x1f5c45))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    ctx.saveGState()
+    ctx.addPath(mark.shape)
+    ctx.clip()
+    linear(ctx, [color(0x2f7a5c), color(0x174635)], from: CGPoint(x: 0, y: mark.r.maxY), to: CGPoint(x: 0, y: mark.r.minY))
+    ctx.restoreGState()
+
+    let e = mark.eyeRadius
+    ctx.setFillColor(color(0xfbf7ee))
+    ctx.fillEllipse(in: CGRect(x: mark.eye.x - e, y: mark.eye.y - e, width: e * 2, height: e * 2))
+
+    ctx.restoreGState()
+
+    // A hairline edge so the cream tile holds its shape on a light Dock.
+    ctx.addPath(tilePath)
+    ctx.setStrokeColor(color(0x000000, 0.07))
+    ctx.setLineWidth(max(1, 2 * px))
+    ctx.strokePath()
 
     return rep
 }
@@ -93,6 +155,9 @@ for variant in variants {
         exit(1)
     }
     try png.write(to: iconset.appendingPathComponent("\(variant.name).png"))
+    if variant.pixels == 1024, let previewURL {
+        try png.write(to: previewURL)
+    }
 }
 
 let iconutil = Process()
