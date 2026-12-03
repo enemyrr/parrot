@@ -41,6 +41,16 @@ enum AudioDevices {
     /// What the system would pick on its own — shown beside "System Default" so
     /// the entry says which microphone that currently is.
     static func systemDefaultInput() -> AudioInputDevice? {
+        guard let device = systemDefaultInputID() else { return nil }
+        guard let uid = string(device, kAudioDevicePropertyDeviceUID),
+              let name = string(device, kAudioObjectPropertyName)
+        else { return nil }
+        return AudioInputDevice(deviceID: device, uid: uid, name: name)
+    }
+
+    /// Just the id of the default input — one property read, for callers that
+    /// already have the device list in hand.
+    static func systemDefaultInputID() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -52,10 +62,7 @@ enum AudioDevices {
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
         )
         guard status == noErr, device != AudioDeviceID(kAudioObjectUnknown) else { return nil }
-        guard let uid = string(device, kAudioDevicePropertyDeviceUID),
-              let name = string(device, kAudioObjectPropertyName)
-        else { return nil }
-        return AudioInputDevice(deviceID: device, uid: uid, name: name)
+        return device
     }
 
     // MARK: - HAL
