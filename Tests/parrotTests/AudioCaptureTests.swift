@@ -176,23 +176,31 @@ final class AudioCaptureTests: XCTestCase {
         }
     }
 
-    func testLevelCallbackFiresOncePerBufferAndTracksLoudness() {
+    /// The meter's level comes once per ~85 ms of audio, not once per tap
+    /// buffer: the tap delivers ~21 ms buffers so the mic starts sooner, and
+    /// the meter's room-floor tracking was tuned on ~85 ms readings. Feeding it
+    /// the short ones let steady background noise flicker through the gate.
+    func testLevelIsReportedPerMeterWindowWhateverTheBufferSize() {
         let capture = AudioCapture()
         let converter = newConverter()
         var levels: [Float] = []
         capture.onLevel = { levels.append($0) }
         let target = AudioCapture.targetFormat
 
-        capture.process(buffer: buffer(frames: 4800, amplitude: 0.5), converter: converter, targetFormat: target)
-        capture.process(buffer: buffer(frames: 4800, amplitude: 0.0), converter: converter, targetFormat: target)
-        capture.process(buffer: buffer(frames: 4800, amplitude: 0.0), converter: converter, targetFormat: target)
+        // 24 tap buffers of 1024 frames at 48 kHz: ~0.5 s, ~6 meter windows.
+        for _ in 0..<24 {
+            capture.process(buffer: buffer(frames: 1024, amplitude: 0.5), converter: converter, targetFormat: target)
+        }
+        XCTAssert((4...6).contains(levels.count), "\(levels.count) levels for 24 buffers")
+        XCTAssertEqual(levels.last ?? 0, 0.5, accuracy: 0.06)
 
-        XCTAssertEqual(levels.count, 3)
-        XCTAssertEqual(levels[0], 0.5, accuracy: 0.06)
-        // The resampler's filter delay means silence doesn't land instantly —
-        // the level falls off over a buffer or so rather than dropping to zero.
-        XCTAssertLessThan(levels[1], levels[0])
-        XCTAssertLessThan(levels[2], 0.01)
+        // Silence falls away once the resampler's filter delay has passed.
+        let before = levels.count
+        for _ in 0..<12 {
+            capture.process(buffer: buffer(frames: 1024, amplitude: 0), converter: converter, targetFormat: target)
+        }
+        XCTAssertGreaterThan(levels.count, before)
+        XCTAssertLessThan(levels.last ?? 1, 0.01)
     }
 
     /// Digital silence is what a mic that isn't delivering sends, so only

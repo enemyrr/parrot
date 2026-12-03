@@ -59,6 +59,14 @@ final class AudioCapture {
     /// Samples short of a full slice, carried into the next buffer so every
     /// slice covers the same length of time.
     private var sliceCarry: [Float] = []
+    /// Samples the meter's level is measured over: ~85 ms, what the meter's
+    /// room-floor tracking was tuned against. The tap delivers ~21 ms buffers
+    /// so the mic starts sooner, and feeding the meter those directly made the
+    /// floor chase the dips in steady background noise, which then flickered
+    /// through the gate. Audio thread only.
+    private static let levelWindow = Int(targetSampleRate * 4096 / 48_000)
+    private var levelSumSquares: Float = 0
+    private var levelCount = 0
 
     /// Called once per recording, on the audio thread, when the first buffer
     /// that isn't digital silence arrives, with the seconds since `start()`.
@@ -115,6 +123,8 @@ final class AudioCapture {
         lock.unlock()
         sliceCarry.removeAll()
         spectrum.reset()
+        levelSumSquares = 0
+        levelCount = 0
 
         // Try the chosen microphone, then every other one, rather than giving
         // up on the first refusal.
@@ -150,6 +160,33 @@ final class AudioCapture {
         )
     }
 
+    /// Does the slow, silent half of opening the microphone ahead of time.
+    ///
+    /// The first recording after launch paid for building the input unit,
+    /// binding it to the device and initialising it, on top of the hardware
+    /// actually powering up — and only the last of those has to wait for the
+    /// key. None of this starts I/O, so the microphone isn't opened and the
+    /// privacy indicator stays off. Safe to call again after a device change;
+    /// a no-op while recording.
+    func prewarm() {
+        guard !isRecording else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        guard let device = candidateDevices().first else { return }
+        let input = engine.inputNode
+        if input.auAudioUnit.deviceID != device.deviceID {
+            do {
+                try input.auAudioUnit.setDeviceID(device.deviceID)
+            } catch {
+                return
+            }
+        }
+        engine.prepare()
+        FileHandle.standardError.write(Data(String(
+            format: "mic prewarmed on %@ in %.0fms\n",
+            device.name, (ProcessInfo.processInfo.systemUptime - started) * 1000
+        ).utf8))
+    }
+
     /// UID of the Mac's own microphone — the one input that is always attached
     /// and never negotiating a radio link.
     private static let builtInUID = "BuiltInMicrophoneDevice"
@@ -162,13 +199,20 @@ final class AudioCapture {
     /// of the room will happily open and record nothing useful, which is a
     /// worse outcome than the laptop microphone a foot from your mouth. No
     /// duplicates: a device that is both configured and default is one try.
+    ///
+    /// One walk of the HAL, not three: every device in it is several property
+    /// reads, and this runs between the key going down and the mic opening.
     private func candidateDevices() -> [AudioInputDevice] {
         let all = AudioDevices.inputs()
+        let preferred = preferredDeviceUID.flatMap { uid in all.first { $0.uid == uid } }
+        let systemDefault = AudioDevices.systemDefaultInputID().flatMap { id in
+            all.first { $0.deviceID == id }
+        }
         var ordered: [AudioInputDevice] = []
         var seen = Set<String>()
         for device in [
-            AudioDevices.device(uid: preferredDeviceUID ?? ""),
-            AudioDevices.systemDefaultInput(),
+            preferred,
+            systemDefault,
             all.first { $0.uid == Self.builtInUID },
         ].compactMap({ $0 }) + all where seen.insert(device.uid).inserted {
             ordered.append(device)
@@ -193,7 +237,10 @@ final class AudioCapture {
         // raises an Objective-C exception that no Swift `catch` can stop.
         // Asking the node for its own format cannot mismatch, so this whole
         // class of crash is gone. The converter is built from the first buffer.
-        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+        // ~21ms at 48 kHz rather than ~85ms: the first audio — and with it the
+        // pill switching from "starting" to listening — arrives a buffer's
+        // length sooner, and the meter moves in smaller steps.
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             self?.process(buffer: buffer, targetFormat: targetFormat)
         }
 
@@ -325,7 +372,17 @@ final class AudioCapture {
         // Before the level and slices, so the pill switches to recording
         // ahead of the first bars it draws.
         if wentLive { onLive?(elapsed) }
-        onLevel?(level)
+        if onLevel != nil {
+            var sumSquares: Float = 0
+            vDSP_svesq(chunk.baseAddress!, 1, &sumSquares, vDSP_Length(count))
+            levelSumSquares += sumSquares
+            levelCount += count
+            if levelCount >= Self.levelWindow {
+                onLevel?((levelSumSquares / Float(levelCount)).squareRoot())
+                levelSumSquares = 0
+                levelCount = 0
+            }
+        }
         if let onSlices {
             sliceCarry.append(contentsOf: chunk)
             var slices: [AudioSlice] = []
