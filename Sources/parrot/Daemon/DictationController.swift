@@ -51,6 +51,26 @@ final class DictationController {
 
     private var isLatched = false
     private var isRecording = false
+
+    /// The audio of every take that hasn't reached history yet, so a crash or
+    /// a quit mid-take doesn't lose it.
+    private let spool = TakeSpool()
+    /// The spool file of the recording in flight.
+    private var currentTake: URL?
+    /// Leftovers are recovered once per launch, after the first warm-up.
+    private var recoveredLeftovers = false
+    /// Takes that have ended but whose text hasn't landed yet. The next take
+    /// can start while earlier ones are still transcribing.
+    private var pendingTakes = 0
+    /// The newest take's delivery. Each take waits on the one before it, so
+    /// text lands in the order it was spoken even when a short take finishes
+    /// transcribing ahead of a long one.
+    private var lastDelivery: Task<Void, Never>?
+    /// Text that finished while a newer take was recording, held until it
+    /// ends. Typing mid-take would land with the held hotkey's modifier
+    /// applied, and a bare-modifier hotkey reads those keystrokes as a
+    /// shortcut and cancels the take.
+    private var heldDeliveries: [() -> Void] = []
     /// Whether the recording in flight has had real audio yet. Until it has,
     /// the pill says the mic is starting rather than drawing a waveform.
     private var micLive = false
@@ -169,6 +189,7 @@ final class DictationController {
         capture.onLive = { [weak self] latency in
             Task { @MainActor in self?.micWentLive(after: latency) }
         }
+        capture.onSamples = { [spool] samples in spool.append(samples) }
 
         // Ahead of the first press, so it only has to start the hardware.
         capture.prewarm()
@@ -198,6 +219,7 @@ final class DictationController {
         // First: a daemon that exits mid-recording must not leave the Mac
         // silent behind it, and there is nobody left to put it back afterwards.
         systemMute.restore()
+        spool.flush()
         monitor?.stop()
         monitor = nil
         accessibilityPoll?.invalidate()
@@ -294,6 +316,7 @@ final class DictationController {
                     // Success marker so `parrot status` doesn't keep reporting a
                     // warm-up failure the daemon has since recovered from.
                     FileHandle.standardError.write(Data("model ready: \(model.id)\n".utf8))
+                    self.recoverLeftoverTakes()
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -502,7 +525,7 @@ final class DictationController {
             guard isRecording else { return }
             discardRecording()
             FileHandle.standardError.write(Data("✗ cancelled\n".utf8))
-            overlay?.hide()
+            settle()
         case .end:
             endRecording()
         }
@@ -530,6 +553,7 @@ final class DictationController {
         isRecording = true
         isLatched = false
         micLive = false
+        currentTake = spool.begin()
         // After the capture opened, not before: a start that throws would
         // otherwise silence the Mac for a recording that never happened.
         if settings.audio.muteWhileDictating {
@@ -607,13 +631,16 @@ final class DictationController {
         micWatchdog?.cancel()
         micWatchdog = nil
         _ = capture.stop()
+        if let currentTake { spool.remove(currentTake) }
+        currentTake = nil
         systemMute.restore()
         isRecording = false
         isLatched = false
         rosterTask?.cancel()
         rosterTask = nil
         rosterPID = nil
-        menuBar?.setState(.idle)
+        menuBar?.setState(pendingTakes > 0 ? .transcribing : .idle)
+        flushHeldDeliveries()
     }
 
     private func endRecording() {
@@ -629,6 +656,9 @@ final class DictationController {
         micWatchdog?.cancel()
         micWatchdog = nil
         let samples = capture.stop()
+        let take = currentTake
+        currentTake = nil
+        spool.finish()
         if let overlay { FileHandle.standardError.write(Data("\(overlay.meterSummary)\n".utf8)) }
         // With the mic, not with the text: transcription and cleanup can take
         // seconds, and there is no reason for the Mac to stay silent through
@@ -641,11 +671,13 @@ final class DictationController {
         overlay?.show(.transcribing)
         menuBar?.setState(.transcribing)
 
-        transcribe(samples: samples, wasLatched: wasLatched)
+        transcribe(samples: samples, wasLatched: wasLatched, take: take)
+        flushHeldDeliveries()
     }
 
     /// The back half of `endRecording`, once the captured audio is in hand.
-    private func transcribe(samples: [Float], wasLatched: Bool) {
+    /// `take` is its spool file, removed once the pipeline is done with it.
+    private func transcribe(samples: [Float], wasLatched: Bool, take: URL?) {
         let seconds = Double(samples.count) / AudioCapture.targetSampleRate
         FileHandle.standardError.write(Data(
             String(format: "○ captured %.2fs · rms %.3f\n", seconds, computeRMS(samples)).utf8
@@ -662,8 +694,8 @@ final class DictationController {
         }
 
         guard !samples.isEmpty, let transcriber else {
-            overlay?.showNotice(samples.isEmpty ? "Nothing recorded" : "Model not ready")
-            menuBar?.setState(.idle)
+            if let take { spool.remove(take) }
+            settle(notice: samples.isEmpty ? "Nothing recorded" : "Model not ready")
             return
         }
 
@@ -680,8 +712,8 @@ final class DictationController {
             rosterTask?.cancel()
             rosterTask = nil
             rosterPID = nil
-            overlay?.hide()
-            menuBar?.setState(.idle)
+            if let take { spool.remove(take) }
+            settle()
             return
         }
 
@@ -690,6 +722,8 @@ final class DictationController {
         let frontBundleID = self.frontBundleID
         self.rosterTask = nil
         self.rosterPID = nil
+        let previous = lastDelivery
+        pendingTakes += 1
 
         // `Task {}` in a main-actor method inherits the main actor, so the
         // pipeline is still built there — after the roster lands, which is the
@@ -697,7 +731,7 @@ final class DictationController {
         // went down and has had the whole utterance to finish; awaiting it here
         // costs nothing in the ordinary case and bounds itself by its own
         // deadline in the bad one.
-        Task { [weak self] in
+        lastDelivery = Task { [weak self] in
             let roster = await rosterTask?.value
             guard let self else { return }
             if let roster, let id = roster.integrationID, let rosterPID {
@@ -705,35 +739,7 @@ final class DictationController {
                 FileHandle.standardError.write(Data("integration: \(roster.summary)\n".utf8))
             }
             let tagger = EntityTagger(roster: roster, settings: self.settings.integrations)
-
-            // Built per dictation rather than held as a field: every component
-            // it names can be swapped by a settings change, and a stale pipeline
-            // would quietly keep using the old one.
-            let pipeline = DictationPipeline(
-                transcriber: transcriber,
-                wordlist: self.wordlist,
-                shortcuts: self.shortcuts,
-                tagger: tagger,
-                cleaner: self.cleaner,
-                cleanup: self.settings.cleanup,
-                style: self.settings.style,
-                bundleID: frontBundleID,
-                store: self.history,
-                languages: LanguageSelection.displayNames(self.settings.languages),
-                // The vocabulary, headed upstream this time: the same terms the
-                // cleaner is told to preserve are the ones the API decoder is
-                // told to listen for — and the names off the screen ride along,
-                // because a tag rule only fires if the decoder heard the name.
-                transcription: TranscriptionContext(
-                    vocabulary: self.spokenVocabulary + tagger.vocabulary,
-                    languages: self.settings.languages
-                ),
-                stats: self.stats,
-                // The transcriber in hand, not the selected id: choosing a model
-                // that isn't downloaded yet keeps the previous one running, and
-                // history and stats have to name the one that did the work.
-                modelID: transcriber.modelID
-            )
+            let pipeline = self.makePipeline(transcriber: transcriber, tagger: tagger, bundleID: frontBundleID)
 
             let text: String?
             var failed = false
@@ -747,24 +753,123 @@ final class DictationController {
                 text = nil
                 failed = true
             }
-            await MainActor.run { [weak self] in
-                if let text, !text.isEmpty {
-                    // Types a sentence, pastes a page: a long hands-free
-                    // transcript typed 20 characters per event took visibly
-                    // long and dropped characters in Electron apps.
-                    TextInjector.put(text)
+            // In history now, or failed for a reason a retry wouldn't fix.
+            if let take { self.spool.remove(take) }
+            await previous?.value
+            self.deliver(text, failed: failed)
+        }
+    }
+
+    /// Built per take rather than held as a field: every component it names
+    /// can be swapped by a settings change, and a stale pipeline would quietly
+    /// keep using the old one.
+    private func makePipeline(transcriber: Transcriber, tagger: EntityTagger, bundleID: String?) -> DictationPipeline {
+        DictationPipeline(
+            transcriber: transcriber,
+            wordlist: wordlist,
+            shortcuts: shortcuts,
+            tagger: tagger,
+            cleaner: cleaner,
+            cleanup: settings.cleanup,
+            style: settings.style,
+            bundleID: bundleID,
+            store: history,
+            languages: LanguageSelection.displayNames(settings.languages),
+            // The vocabulary, headed upstream this time: the same terms the
+            // cleaner is told to preserve are the ones the API decoder is
+            // told to listen for — and the names off the screen ride along,
+            // because a tag rule only fires if the decoder heard the name.
+            transcription: TranscriptionContext(
+                vocabulary: spokenVocabulary + tagger.vocabulary,
+                languages: settings.languages
+            ),
+            stats: stats,
+            // The transcriber in hand, not the selected id: choosing a model
+            // that isn't downloaded yet keeps the previous one running, and
+            // history and stats have to name the one that did the work.
+            modelID: transcriber.modelID
+        )
+    }
+
+    /// Types a finished take's text, or holds it while a newer take records.
+    private func deliver(_ text: String?, failed: Bool) {
+        guard !isRecording else {
+            heldDeliveries.append { [weak self] in self?.deliver(text, failed: failed) }
+            return
+        }
+        pendingTakes -= 1
+        if let text, !text.isEmpty {
+            // Types a sentence, pastes a page: a long hands-free transcript
+            // typed 20 characters per event took visibly long and dropped
+            // characters in Electron apps.
+            TextInjector.put(text)
+        }
+        settle(notice: failed ? "Couldn't transcribe" : nil)
+    }
+
+    /// Delivers, in order, whatever finished while the last take recorded.
+    private func flushHeldDeliveries() {
+        let held = heldDeliveries
+        heldDeliveries = []
+        held.forEach { $0() }
+    }
+
+    /// Puts the pill and the menu bar back once nothing is recording: still
+    /// transcribing while any take is, otherwise hidden and idle. Leaves a
+    /// live recording or an overlay preview alone, since either may have
+    /// started while an earlier take was still in the pipeline.
+    private func settle(notice: String? = nil) {
+        guard !isRecording, !isPreviewing else { return }
+        if let notice {
+            overlay?.showNotice(notice)
+        } else if pendingTakes > 0 {
+            overlay?.show(.transcribing)
+        } else {
+            overlay?.hide()
+        }
+        menuBar?.setState(pendingTakes > 0 ? .transcribing : .idle)
+    }
+
+    // MARK: - Recovery
+
+    /// Transcribes takes a previous run died holding, into History. Never
+    /// typed: the cursor they were meant for is long gone, and text appearing
+    /// in whatever is in front at launch would be worse than none.
+    private func recoverLeftoverTakes() {
+        guard !recoveredLeftovers, let transcriber else { return }
+        recoveredLeftovers = true
+        let leftovers = spool.claimLeftovers()
+        guard !leftovers.isEmpty else { return }
+        // History is the only place recovered text can go.
+        guard history != nil else {
+            FileHandle.standardError.write(Data("recovery: \(leftovers.count) unfinished take(s), dropped — history is off\n".utf8))
+            leftovers.forEach(spool.remove)
+            return
+        }
+        FileHandle.standardError.write(Data("recovery: \(leftovers.count) unfinished take(s) from the last run\n".utf8))
+
+        Task { [weak self] in
+            var recovered = 0
+            for url in leftovers {
+                guard let self else { return }
+                defer { self.spool.remove(url) }
+                guard let samples = try? TakeSpool.read(url), SpeechGate.evaluate(samples).hasSpeech else { continue }
+                let pipeline = self.makePipeline(
+                    transcriber: transcriber,
+                    tagger: .empty,
+                    bundleID: nil
+                )
+                let seconds = Double(samples.count) / AudioCapture.targetSampleRate
+                if let text = try? await pipeline.process(samples: samples, seconds: seconds, latched: false), !text.isEmpty {
+                    recovered += 1
                 }
-                // Cleanup can take seconds, and the next recording — or an
-                // overlay preview — may already have started. Clearing the pill
-                // then would hide a session that is still live.
-                guard let self, !self.isRecording, !self.isPreviewing else { return }
-                if failed {
-                    self.overlay?.showNotice("Couldn't transcribe")
-                } else {
-                    self.overlay?.hide()
-                }
-                self.menuBar?.setState(.idle)
             }
+            guard let self, recovered > 0, !self.isRecording, !self.isPreviewing, self.pendingTakes == 0 else { return }
+            self.overlay?.showNotice(
+                recovered == 1 ? "Recovered a dictation — it's in History" : "Recovered \(recovered) dictations — in History",
+                isError: false,
+                for: 4
+            )
         }
     }
 

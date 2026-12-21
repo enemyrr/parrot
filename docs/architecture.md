@@ -32,7 +32,7 @@ This is the part worth being precise about, because each feature reads something
 
 | Path | Reads | Leaves the Mac | Stored |
 |---|---|---|---|
-| **Transcription** | the microphone | only with `gpt-transcribe` | audio never; text to history |
+| **Transcription** | the microphone | only with `gpt-transcribe` | audio until the take is in history (`pending/`); text to history |
 | **File transcription** | a file you point it at | only with `gpt-transcribe` | audio never; text to history |
 | **Dictation** | the front app's bundle id | no | — |
 | **Integrations** | short labels in the front window | names only, as hints, if a remote model is configured | never |
