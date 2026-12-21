@@ -32,6 +32,11 @@ enum ParrotPaths {
         dataDirectory.appendingPathComponent("stats.jsonl")
     }
 
+    /// Audio of takes not yet in history. See `TakeSpool`.
+    static var pendingTakesDirectory: URL {
+        dataDirectory.appendingPathComponent("pending", isDirectory: true)
+    }
+
     /// Daemon logs. `~/Library/Logs` rather than `/tmp` so they survive a
     /// reboot and show up in Console.app.
     static var logDirectory: URL {

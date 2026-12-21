@@ -55,6 +55,9 @@ final class AudioCapture {
     /// Called with each consecutive `sliceSeconds` of audio, for the overlay's
     /// waveform. Same thread rules as `onLevel`.
     var onSlices: (([AudioSlice]) -> Void)?
+    /// Called with every converted chunk, for the take spool. Same thread
+    /// rules as `onLevel`, and it must not block either.
+    var onSamples: (([Float]) -> Void)?
     private let spectrum = Spectrum(sampleRate: targetSampleRate)
     /// Samples short of a full slice, carried into the next buffer so every
     /// slice covers the same length of time.
@@ -369,6 +372,7 @@ final class AudioCapture {
         if wentLive { isLive = true }
         lock.unlock()
 
+        onSamples?(Array(chunk))
         // Before the level and slices, so the pill switches to recording
         // ahead of the first bars it draws.
         if wentLive { onLive?(elapsed) }

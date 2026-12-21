@@ -178,6 +178,12 @@ parrot history clear            # delete everything
 
 Turn **Keep a history** off under Home → Advanced to record nothing. Worth knowing: this captures everything you dictate, including anything you accidentally dictate into a password field.
 
+### Recovery
+
+While you talk, parrot writes the take's audio to `~/.local/share/parrot/pending/` (mode `0600`). The file is deleted when the take reaches history. If parrot crashes or quits mid-take, the next launch transcribes what is left into History and says so in the pill. Recovered text is never typed, because the cursor it was meant for is gone. With history off, leftover takes are deleted unread.
+
+You can start the next take while the last one is still transcribing. Text lands in the order you spoke it, and a result never types while you hold the key for a newer take.
+
 Usage counters live separately in `stats.jsonl` and hold no text at all, so they keep working with history off:
 
 ```sh
